@@ -18,6 +18,9 @@ pub use self::mesh::lod::{
     LodFinalizeSettings, LodGroupRequest, LodRequest, LodSettings, LodSource, ResolvedLodSettings,
 };
 
+/// Include this producer identity in caches of baked animation payloads.
+pub const ANIMATION_PRODUCER: &str = "acl-2.2.0-rtm-2.4.0-vqv-125hz-v2";
+
 /// Include this producer identity, the content manifest and mesh recipes in bake cache keys.
 pub const MESH_LOD_PRODUCER: &str = "clustered-v7-surface-correspondence";
 
@@ -725,6 +728,17 @@ impl PakBuf {
                 asset => asset,
             };
             let policy = StoragePolicy {
+                animation: if matches!(asset, Asset::Animation(_)) {
+                    anyhow::ensure!(
+                        !selected.animation_conflict,
+                        "conflicting animation storage policies for {}: {}",
+                        asset_path.display(),
+                        selected.groups.join(", ")
+                    );
+                    selected.animation
+                } else {
+                    content::AnimationCompression::None
+                },
                 segment: if debug_bake {
                     // set_segments checked that every enabled group fits in a segment ID.
                     selected.group as u16 + 1

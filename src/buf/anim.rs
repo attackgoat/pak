@@ -1,10 +1,13 @@
 use {
-    super::{Asset, Canonicalize, Writer, file_key, mesh_source::MeshSource},
+    super::{
+        Asset, Canonicalize, Writer, content::AnimationCompression, file_key,
+        mesh_source::MeshSource,
+    },
     crate::{
         AnimationId,
-        anim::{Animation, Channel, Outputs},
+        anim::{Animation, Channel, CompressedAnimation, Outputs},
     },
-    anyhow::Context as _,
+    anyhow::{Context as _, ensure},
     gltf::animation::{
         Interpolation as GltfInterpolation,
         util::{ReadOutputs, Rotations},
@@ -13,7 +16,7 @@ use {
     parking_lot::Mutex,
     serde::Deserialize,
     std::{
-        collections::HashSet,
+        collections::{HashSet, VecDeque},
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
@@ -46,11 +49,15 @@ impl AnimationAsset {
         let asset = self.clone().into();
         let key = file_key(&project_dir, &path);
 
-        if let Some(h) = writer.lock().asset_id(&asset, Some(&key))? {
-            return h
-                .as_animation()
-                .context("asset context returned non-animation id");
-        }
+        let policy = {
+            let mut writer = writer.lock();
+            if let Some(h) = writer.asset_id(&asset, Some(&key))? {
+                return h
+                    .as_animation()
+                    .context("asset context returned non-animation id");
+            }
+            writer.policy_for(&asset)
+        };
 
         info!("Baking animation: {}", key);
 
@@ -121,8 +128,13 @@ impl AnimationAsset {
             let inputs = data
                 .read_inputs()
                 .context("reading animation inputs")?
-                .map(|input| Duration::from_secs_f32(input).as_millis() as u32)
-                .collect::<Vec<_>>();
+                .map(|input| {
+                    let time =
+                        Duration::try_from_secs_f32(input).context("invalid animation time")?;
+                    u32::try_from(time.as_millis())
+                        .context("animation time exceeds u32 milliseconds")
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             if inputs.is_empty() {
                 warn!("Empty channel data");
 
@@ -198,6 +210,23 @@ impl AnimationAsset {
             channels.push(Channel::new(name, interpolation, inputs, outputs)?);
         }
 
+        let animation = Animation::new(channels);
+        let baked = match policy.animation {
+            AnimationCompression::None => BakedAnimation::Channels(animation),
+            AnimationCompression::Acl => {
+                ensure!(
+                    animation.channels().len() == anim.channels().count(),
+                    "ACL cannot encode skipped or excluded channels in {key}"
+                );
+                let hierarchy = joint_hierarchy(&doc, &anim)
+                    .with_context(|| format!("resolving animation skin for {key}"))?;
+                BakedAnimation::Compressed(
+                    CompressedAnimation::encode(&animation, &hierarchy)
+                        .with_context(|| format!("encoding animation {key}"))?,
+                )
+            }
+        };
+
         let mut writer = writer.lock();
         if let Some(id) = writer.asset_id(&asset, Some(&key))? {
             return id
@@ -205,8 +234,7 @@ impl AnimationAsset {
                 .context("asset context returned non-animation id");
         }
 
-        let policy = writer.policy_for(&asset);
-        let id = writer.push_animation(Animation::new(channels), policy)?;
+        let id = writer.push_animation(baked, policy)?;
         writer.commit_asset(asset, id, Some(key))?;
 
         Ok(id)
@@ -234,6 +262,57 @@ impl AnimationAsset {
     pub fn src(&self) -> Option<&Path> {
         self.src.as_deref()
     }
+}
+
+pub(super) enum BakedAnimation {
+    Channels(Animation),
+    Compressed(CompressedAnimation),
+}
+
+/// Match glTF node IDs before reducing targets to names. ACL's parent indices
+/// refer to input order, independently of the sorted output target slots.
+fn joint_hierarchy<'a>(
+    doc: &'a gltf::Document,
+    animation: &gltf::Animation<'a>,
+) -> anyhow::Result<Vec<(&'a str, Option<usize>)>> {
+    let targets = animation
+        .channels()
+        .map(|c| c.target().node().index())
+        .collect::<HashSet<_>>();
+    let mut matches = doc.skins().filter(|skin| {
+        skin.joints().len() == targets.len()
+            && skin
+                .joints()
+                .map(|joint| joint.index())
+                .collect::<HashSet<_>>()
+                == targets
+    });
+    let skin = matches
+        .next()
+        .context("ACL requires all joints of one skin")?;
+    ensure!(matches.next().is_none(), "ambiguous animation skin");
+    let mut roots = targets.clone();
+    for joint in skin.joints() {
+        for child in joint.children().filter(|c| targets.contains(&c.index())) {
+            ensure!(roots.remove(&child.index()), "multiple joint parents");
+        }
+    }
+    ensure!(roots.len() == 1, "ACL requires one joint tree");
+    let root = skin
+        .joints()
+        .find(|j| roots.contains(&j.index()))
+        .context("missing root joint")?;
+    let mut pending = VecDeque::from([(root, None)]);
+    let mut joints = Vec::with_capacity(targets.len());
+    while let Some((node, parent)) = pending.pop_front() {
+        let index = joints.len();
+        joints.push((node.name().context("unnamed animation joint")?, parent));
+        for child in node.children().filter(|c| targets.contains(&c.index())) {
+            pending.push_back((child, Some(index)));
+        }
+    }
+    ensure!(joints.len() == targets.len(), "cyclic animation skin");
+    Ok(joints)
 }
 
 impl Canonicalize for AnimationAsset {

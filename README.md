@@ -62,6 +62,7 @@ All fields are optional.
 Item | Description
 ---- | -----------
 compression | `'snap'`, `'brotli'`, or unspecified (_no compression_).
+animation-compression | `'none'` (default) or `'acl'` to compress skeletal animations.
 default-lods | (_array_, default `[]`) Default layout requests inherited by meshes, each containing `layout` and `simplify`.
 default-source-lods | (_`boolean`_, default `false`) Request complete source-layout chains for static primitives. Meshes can override with `source-lods` or opt out of inheritance.
 buffer-size | (_`unsigned integer`_) Brotli buffer size. Used only when `compression = 'brotli'`. Defaults to `4096`.
@@ -91,7 +92,7 @@ enabled | (_`boolean`_) Global flag which may be used to prevent baking of this 
 
 ## 3D Animations
 
-Bone structures and per-channel frame sample data may be loaded from `.gltf` or `.glb` files.
+Skeletal animations may be loaded from `.gltf` or `.glb` files.
 
 _Example, `cool-walk.toml`:_
 
@@ -115,6 +116,25 @@ Item | Description
 `src` | File path to a `.gltf` or `.glb` animation. May be relative to the `[animation]` TOML file or absolute where the root is the same folder as the `[content]` TOML file. When unspecified, attempts to load an animation with the same name as the `[animation]` TOML file.
 `name` | Specific animation name (for use with files containing more than one animation).
 `exclude` | Array of animation channel names to exclude from the import.
+
+### Animation Storage
+
+Pak can compress animations with the [Animation Compression Library (ACL)](https://github.com/nfrechette/acl).
+Load animations as usual and Pak decompresses them automatically. To fit more
+animations in memory, you can also keep them compressed and read individual
+poses during playback.
+
+_Example, `game_art.toml`:_
+
+```toml
+[[content.group]]
+assets = ['animations/*.toml']
+animation-compression = 'acl'
+```
+
+Set `animation-compression` in `[content]` for the entire package or in
+`[[content.group]]` for a specific group. Compression can change the motion
+slightly. Choose `'none'` to preserve the original keyframes and their timing.
 
 ## 3D Meshes
 
@@ -268,7 +288,7 @@ Consumers must select a complete group snapshot together; an omitted material pa
 means zero triangles at that level. `Mesh::bounds()` encloses canonical and alternative geometry.
 
 See [grouped surface LODs](docs/grouped-surface-lods.md) for the API, error metrics, limitations,
-and consumer migration. Archives now use **V1.11** and must be rebaked; include
+and consumer migration. Archives older than **V1.11** must be rebaked; include
 `pak::buf::MESH_LOD_PRODUCER` in consumer cache keys.
 
 ## Raw Blobs

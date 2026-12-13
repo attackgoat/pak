@@ -28,6 +28,8 @@ pub struct Content {
     #[serde(default, rename = "default-source-lods")]
     default_source_lods: bool,
 
+    #[serde(default, rename = "animation-compression")]
+    animation_compression: AnimationCompression,
     #[serde(default, rename = "texture-compression")]
     texture_compression: bool,
 
@@ -85,6 +87,9 @@ impl Content {
 
         for (group_index, group) in self.groups().filter(|group| group.enabled()).enumerate() {
             let compression = group.compression(inherited)?;
+            let animation = group
+                .animation_compression
+                .unwrap_or(self.animation_compression);
             let texture_compression = group.texture_compression(self.texture_compression);
             let group_name = group
                 .name()
@@ -111,6 +116,8 @@ impl Content {
 
             for path in group_paths.into_keys() {
                 if let Some(existing) = selected.get_mut(&path) {
+                    // The asset kind isn't known until the descriptor is parsed.
+                    existing.animation_conflict |= existing.animation != animation;
                     if existing.compression != compression
                         || existing.texture_compression != texture_compression
                     {
@@ -127,6 +134,8 @@ impl Content {
                         path.clone(),
                         SelectedAsset {
                             path,
+                            animation,
+                            animation_conflict: false,
                             compression,
                             texture_compression,
                             group: group_index,
@@ -184,6 +193,14 @@ impl Content {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum AnimationCompression {
+    Acl,
+    #[default]
+    None,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
 pub enum CompressionType {
     /// Higher compression ratio but slower to decode and encode.
@@ -203,6 +220,8 @@ pub enum CompressionType {
 pub struct Group {
     name: Option<String>,
 
+    #[serde(rename = "animation-compression")]
+    animation_compression: Option<AnimationCompression>,
     compression: Option<CompressionType>,
 
     #[serde(rename = "texture-compression")]
@@ -307,6 +326,8 @@ impl Group {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SelectedAsset {
     pub(crate) path: PathBuf,
+    pub(super) animation: AnimationCompression,
+    pub(super) animation_conflict: bool,
     pub(crate) compression: Option<Compression>,
     pub(crate) texture_compression: bool,
     pub(crate) group: usize,

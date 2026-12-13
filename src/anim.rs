@@ -1,3 +1,12 @@
+mod compressed;
+mod uniform;
+
+pub use self::{
+    compressed::{AnimationFormat, CompressedAnimation},
+    uniform::UniformAnimation,
+};
+pub use acl_codec::Transform;
+
 use {
     super::{Quat, Vec3},
     serde::{Deserialize, Deserializer, Serialize, de::Error},
