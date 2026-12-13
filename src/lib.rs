@@ -14,7 +14,7 @@ mod mesh_lod_report;
 
 use {
     self::{
-        anim::Animation,
+        anim::{Animation, CompressedAnimation},
         bitmap::{Bitmap, BitmapCompression, BitmapInfo, CompressedBitmap},
         bitmap_font::BitmapFont,
         compression::Compression,
@@ -101,7 +101,7 @@ struct Data {
     opacity_micromap_infos: Vec<OpacityMicromapInfo>,
 
     // These fields are loaded on demand
-    anims: Vec<DataRef<Animation>>,
+    anims: Vec<AnimationData>,
     bitmap_fonts: Vec<DataRef<BitmapFont>>,
     bitmaps: Vec<BitmapData>,
     blobs: Vec<DataRef<Vec<u8>>>,
@@ -116,6 +116,13 @@ struct SegmentMeta {
     filename: String,
     generation: [u8; 32],
     hash: u64,
+}
+
+// Variant zero has exactly the V1.11 DataRef::Ref(DataRange) wire layout.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum AnimationData {
+    Channels(DataRange),
+    Compressed(DataRange),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -300,7 +307,7 @@ pub trait Pak {
 
     // --- "Read" functions
 
-    /// Gets the corresponding animation for the given ID.
+    /// Reads ordinary channels, automatically decoding compressed animations.
     fn read_animation_id(&mut self, id: impl Into<AnimationId>) -> Result<Animation, Error>;
 
     /// Reads the corresponding bitmap for the given ID.
@@ -488,6 +495,37 @@ impl PakBuf {
             .transpose()
     }
 
+    fn animation_data(&self, id: AnimationId) -> Result<AnimationData, Error> {
+        let entry = self.data.anims.get(id.0).ok_or(ErrorKind::InvalidInput)?;
+        if let AnimationData::Compressed(range) = entry
+            && range.compression.is_some()
+        {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        Ok(entry.clone())
+    }
+
+    /// Reads a compressed animation or returns `None` without loading uncompressed
+    /// channels. The returned clip is independent of the archive.
+    pub fn read_compressed_animation_id(
+        &mut self,
+        id: impl Into<AnimationId>,
+    ) -> Result<Option<CompressedAnimation>, Error> {
+        let AnimationData::Compressed(range) = self.animation_data(id.into())? else {
+            return Ok(None);
+        };
+        self.deserialize(&range).map(Some)
+    }
+
+    /// Like `read_compressed_animation_id`, looking up the animation by key.
+    pub fn read_compressed_animation(
+        &mut self,
+        key: impl AsRef<str>,
+    ) -> Result<Option<CompressedAnimation>, Error> {
+        let id = self.animation_id(key).ok_or(ErrorKind::InvalidInput)?;
+        self.read_compressed_animation_id(id)
+    }
+
     /// Returns header-resident bitmap information without reading either payload variant.
     pub fn bitmap_info_id(&self, id: impl Into<BitmapId>) -> Option<BitmapInfo> {
         self.data.bitmaps.get(id.into().0).map(|bitmap| bitmap.info)
@@ -664,10 +702,13 @@ impl PakBuf {
         }
 
         let magic_bytes: [u8; 20] = decode(&mut stream, "Unable to read magic bytes")?;
-        if &magic_bytes != b"ATTACKGOAT-PAK-V1.11" {
+        if !matches!(
+            &magic_bytes,
+            b"ATTACKGOAT-PAK-V1.11" | b"ATTACKGOAT-PAK-V1.12"
+        ) {
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                "incompatible pak format; expected V1.11 grouped geometry, rebake the archive",
+                "incompatible pak format; expected V1.11 or V1.12, rebake the archive",
             ));
         }
 
@@ -703,6 +744,17 @@ impl PakBuf {
             decode(&mut header, "Unable to read header")?
         };
 
+        if &magic_bytes == b"ATTACKGOAT-PAK-V1.11"
+            && data
+                .anims
+                .iter()
+                .any(|a| matches!(a, AnimationData::Compressed(_)))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "compressed animations require V1.12",
+            ));
+        }
         Self::validate_header(&data)?;
 
         trace!(
@@ -940,13 +992,12 @@ impl Pak for PakBuf {
 
         trace!("Deserializing animation {}", id.0);
 
-        let range = self
-            .data
-            .anims
-            .get(id.0)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
-            .data_range()?;
-        self.deserialize(&range)
+        match self.animation_data(id)? {
+            AnimationData::Channels(range) => self.deserialize(&range),
+            AnimationData::Compressed(range) => self
+                .deserialize::<CompressedAnimation>(&range)?
+                .decompress(),
+        }
     }
 
     /// Reads the corresponding bitmap for the given ID.

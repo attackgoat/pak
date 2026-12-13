@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2 (unreleased)
+
+- Set `animation-compression = 'acl'` to compress skeletal animations. Ordinary
+  reads decompress them automatically. `PakBuf::read_compressed_animation[_id]`
+  lets you keep them compressed in memory and decode poses during playback.
+- Read V1.11 and V1.12. Only packs containing compressed animations use V1.12.
+  Building the reader or baker requires a C++17 compiler.
+
 ## 0.8.1 (unreleased)
 
 - Remove redundant homepage metadata to silence a Cargo warning. The API and

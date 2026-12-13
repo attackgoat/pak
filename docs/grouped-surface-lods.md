@@ -165,7 +165,9 @@ loss of cross-material group semantics.
 
 ## Archives, diagnostics, and consumer handoff
 
-The archive format is **V1.11**; older archives are rejected with a rebake message.
+Grouped surfaces use the same layout in **V1.11** and **V1.12** (with
+[compressed animations](../README.md#animation-storage)). Older archives
+are rejected with a rebake message.
 The producer identity is `clustered-v7-surface-correspondence`. Update consumer cache keys
 using `pak::buf::MESH_LOD_PRODUCER` plus recipes/manifests and rebuild assets.
 

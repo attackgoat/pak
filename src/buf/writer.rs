@@ -1,9 +1,11 @@
 use {
-    super::{super::compression::Compression, Asset, CargoWatches},
+    super::{
+        super::compression::Compression, Asset, CargoWatches, anim::BakedAnimation,
+        content::AnimationCompression,
+    },
     crate::{
-        AnimationId, BitmapData, BitmapFontId, BitmapId, BlobId, Data, DataRange, DataRef, Id,
-        MaterialId, MaterialInfo, MeshId, OpacityMicromapId, SceneId, SegmentMeta,
-        anim::Animation,
+        AnimationData, AnimationId, BitmapData, BitmapFontId, BitmapId, BlobId, Data, DataRange,
+        DataRef, Id, MaterialId, MaterialInfo, MeshId, OpacityMicromapId, SceneId, SegmentMeta,
         bitmap::{Bitmap, BitmapInfo},
         bitmap_font::BitmapFont,
         mesh::Mesh,
@@ -34,6 +36,7 @@ static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct StoragePolicy {
+    pub(super) animation: AnimationCompression,
     pub(super) segment: u16,
     pub(super) compression: Option<Compression>,
     pub(super) texture_compression: bool,
@@ -41,7 +44,8 @@ pub(super) struct StoragePolicy {
 
 impl StoragePolicy {
     fn has_same_encoding(self, other: Self) -> bool {
-        self.compression == other.compression
+        self.animation == other.animation
+            && self.compression == other.compression
             && self.texture_compression == other.texture_compression
     }
 }
@@ -217,11 +221,19 @@ impl Drop for Spool {
 impl Writer {
     pub fn push_animation(
         &mut self,
-        animation: Animation,
-        policy: StoragePolicy,
+        animation: BakedAnimation,
+        mut policy: StoragePolicy,
     ) -> Result<AnimationId, Error> {
         let id = AnimationId(self.data.anims.len());
-        let data = self.spool(&animation, policy)?;
+        let data = match animation {
+            BakedAnimation::Channels(channels) => {
+                AnimationData::Channels(self.spool_range(&channels, policy)?)
+            }
+            BakedAnimation::Compressed(clip) => {
+                policy.compression = None;
+                AnimationData::Compressed(self.spool_range(&clip, policy)?)
+            }
+        };
         self.data.anims.push(data);
 
         Ok(id)
@@ -722,6 +734,13 @@ impl Writer {
     where
         T: Serialize,
     {
+        self.spool_range(data, policy).map(DataRef::Ref)
+    }
+
+    fn spool_range<T>(&mut self, data: &T, policy: StoragePolicy) -> Result<DataRange, Error>
+    where
+        T: Serialize,
+    {
         if policy.segment as usize > self.segment_names.len() {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -760,7 +779,7 @@ impl Writer {
             .entry(policy.segment)
             .or_default()
             .push((range.clone(), policy.compression));
-        Ok(DataRef::Ref(range))
+        Ok(range)
     }
 
     fn sidecar_is_reusable(
@@ -827,8 +846,15 @@ impl Writer {
         mut writer: &mut (impl Write + Seek),
         data: &mut Data,
     ) -> Result<(), Error> {
-        let mut magic_bytes = [0u8; 20];
-        magic_bytes.copy_from_slice(b"ATTACKGOAT-PAK-V1.11");
+        let magic_bytes = if data
+            .anims
+            .iter()
+            .any(|a| matches!(a, AnimationData::Compressed(_)))
+        {
+            *b"ATTACKGOAT-PAK-V1.12"
+        } else {
+            *b"ATTACKGOAT-PAK-V1.11"
+        };
 
         // Write a known value so we can identify this file
         bincode::serde::encode_into_std_write(magic_bytes, &mut writer, bincode::config::legacy())
@@ -899,9 +925,13 @@ impl Writer {
 
     fn offset_root_ranges(data: &mut Data, base: u64) -> Result<(), Error> {
         fn offset<T>(data: &mut DataRef<T>, base: u64) -> Result<(), Error> {
-            if let DataRef::Ref(range) = data
-                && range.segment == 0
-            {
+            if let DataRef::Ref(range) = data {
+                offset_range(range, base)?;
+            }
+            Ok(())
+        }
+        fn offset_range(range: &mut DataRange, base: u64) -> Result<(), Error> {
+            if range.segment == 0 {
                 range.range.start = range.range.start.checked_add(base).ok_or_else(|| {
                     Error::new(ErrorKind::InvalidData, "pak payload offset overflow")
                 })?;
@@ -911,8 +941,12 @@ impl Writer {
             }
             Ok(())
         }
-        for range in &mut data.anims {
-            offset(range, base)?;
+        for animation in &mut data.anims {
+            match animation {
+                AnimationData::Channels(range) | AnimationData::Compressed(range) => {
+                    offset_range(range, base)?;
+                }
+            }
         }
         for bitmap in &mut data.bitmaps {
             offset(&mut bitmap.raw, base)?;
@@ -992,9 +1026,8 @@ mod test {
 
     fn policy(compression: Option<Compression>) -> StoragePolicy {
         StoragePolicy {
-            segment: 0,
             compression,
-            texture_compression: false,
+            ..Default::default()
         }
     }
 
