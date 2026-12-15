@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0 (unreleased)
+
+- Read and write V1.13 only. Typed 64-bit recipe keys identify assets and their
+  dependencies. `mesh(name)` resolves an alias and `read_mesh(key)`
+  loads the mesh. Per-kind key iterators include anonymous assets.
+- Bake unique recipes in parallel and write them in a deterministic order.
+  Mesh metadata hooks receive the keys of the meshes in each batch.
+
 ## 0.8.2 (unreleased)
 
 - Set `animation-compression = 'acl'` to compress skeletal animations. Ordinary

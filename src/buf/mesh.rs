@@ -1,12 +1,8 @@
 pub mod lod;
 
 use {
-    super::{
-        Canonicalize, CargoWatches, Euler, Rotation, Writer, blob::BlobAsset, file_key,
-        mesh_source::MeshSource,
-    },
+    super::{Canonicalize, CargoWatches, Euler, Imports, Rotation, mesh_source::MeshSource},
     crate::{
-        MeshId,
         index::IndexBuffer,
         mesh::{Geometry, Joint, Mesh, Primitive, Skin, VertexType},
     },
@@ -24,7 +20,6 @@ use {
         simplify_sloppy, unstripify,
     },
     ordered_float::OrderedFloat,
-    parking_lot::Mutex,
     serde::{
         Deserialize, Deserializer,
         de::{SeqAccess, Visitor, value::SeqAccessDeserializer},
@@ -32,11 +27,9 @@ use {
     std::{
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
         fmt::Formatter,
-        io::{Error, ErrorKind},
         iter::repeat_n,
         num::FpCategory,
         path::{Path, PathBuf},
-        sync::Arc,
     },
 };
 
@@ -94,6 +87,37 @@ pub struct MeshAsset {
     tangents: Option<bool>,
 }
 
+super::identity::recipe_fields!(MeshAsset {
+    authored_lods,
+    blob,
+    data,
+    euler,
+    flip_x,
+    flip_y,
+    flip_z,
+    ignore_skin,
+    ignore_texture1,
+    inherit_lods,
+    lod,
+    lods,
+    lod_lock_border,
+    lod_target_error,
+    max_index,
+    min_lod_triangles,
+    name,
+    normals,
+    offset,
+    optimize,
+    optimize_vertex_cache,
+    overdraw_threshold,
+    rotation,
+    scale,
+    scene_name,
+    source_lods,
+    src,
+    tangents,
+});
+
 impl MeshAsset {
     pub const DEFAULT_LOD_MIN: usize = 64;
     pub const DEFAULT_LOD_TARGET_ERROR: f32 = 0.05;
@@ -131,51 +155,19 @@ impl MeshAsset {
         }
     }
 
-    /// Reads and processes 3D mesh source files into an existing `.pak` file buffer.
-    pub fn bake(
-        &self,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-        path: Option<impl AsRef<Path>>,
-    ) -> anyhow::Result<MeshId> {
-        let src = self
-            .src()
-            .ok_or(anyhow::Error::msg("unspecified mesh source"))?;
+    pub(super) fn bake(&self, imports: &Imports) -> anyhow::Result<Mesh> {
+        let src = self.src().context("unspecified mesh source")?;
+        self.re_run_if_changed(imports.cargo_watches);
 
-        // Early-out if we have already baked this mesh
-        let asset = self.clone().into();
-        let key = path.as_ref().map(|path| file_key(&project_dir, path));
-
-        if let Some(id) = writer.lock().asset_id(&asset, key.as_deref())? {
-            return id.as_mesh().context("asset context returned non-mesh id");
-        }
-
-        let cargo_watches = writer.lock().cargo_watches;
-        self.re_run_if_changed(cargo_watches);
-
-        // If a path is given it will be available as a key inside the .pak (paths are not
-        // given if the asset is specified inline - those are only available in the .pak via ID)
-        if let Some(key) = &key {
-            // This mesh will be accessible using this key
-            info!("Baking mesh: {}", key);
-        } else {
-            // This mesh will only be accessible using the handle
-            info!("Baking mesh: {} (inline)", file_key(&project_dir, src));
-        }
-
-        // Resolve pack defaults only for import; Writer keys and policies use the raw recipe.
+        // Pack defaults affect the import, not the authored recipe's key.
         let mut effective = self.clone();
-        {
-            let writer = writer.lock();
-            effective.lods = Some(self.resolve_lod_requests(&writer.default_lods)?);
-            effective.source_lods = Some(
-                self.source_lods
-                    .unwrap_or(self.inherit_lods() && writer.default_source_lods),
-            );
-            effective.lod.inherit(&writer.lod);
-        }
-        let requests = writer.lock().mesh_lod_requests;
-        if let Some(requests) = requests {
+        effective.lods = Some(self.resolve_lod_requests(&imports.default_lods)?);
+        effective.source_lods = Some(
+            self.source_lods
+                .unwrap_or(self.inherit_lods() && imports.default_source_lods),
+        );
+        effective.lod.inherit(&imports.lod);
+        if let Some(requests) = imports.mesh_lod_requests {
             let mut layouts = effective
                 .lod_requests()
                 .iter()
@@ -197,33 +189,10 @@ impl MeshAsset {
             }
             effective.lods = Some(layouts.into_values().collect());
         }
-        let source = writer.lock().mesh_sources.load(src);
-        let mut mesh = source
-            .and_then(|source| effective.to_mesh_with_source(src, &source))
-            .map_err(|err| Error::new(ErrorKind::InvalidData, err))
-            .context("Baking mesh data")?;
-
-        // Bake the unstructured data blob too
-        if let Some(data) = &self.blob {
-            let data_id = Writer::with_asset_policy(writer, &asset, || {
-                BlobAsset::new(data)
-                    .bake(writer, &project_dir)
-                    .context("Baking unstructured mesh data")
-            })?;
-            mesh.set_blob(data_id);
-        }
-
-        // Check again to see if we are the first one to finish this
-        let mut writer = writer.lock();
-        if let Some(id) = writer.asset_id(&asset, key.as_deref())? {
-            return id.as_mesh().context("asset context returned non-mesh id");
-        }
-
-        let policy = writer.policy_for(&asset);
-        let id = writer.push_mesh(mesh, policy)?;
-        writer.commit_asset(asset, id, key)?;
-
-        Ok(id)
+        let source = imports.mesh_sources.lock().load(src)?;
+        effective
+            .to_mesh_with_source(src, &source)
+            .with_context(|| format!("baking mesh {}", src.display()))
     }
 
     #[cfg(test)]
@@ -1414,7 +1383,7 @@ impl Canonicalize for MeshAsset {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum MaxIndex {
+pub(super) enum MaxIndex {
     U8,
     U16,
     Exact(u32),

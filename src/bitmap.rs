@@ -111,7 +111,7 @@ impl Bitmap {
     /// Returns a block-compressed variant attached before pak storage.
     ///
     /// Raw bitmaps read from a pak do not load or contain this variant. Use
-    /// `PakBuf::read_compressed_bitmap_id` to read its separate payload.
+    /// `PakBuf::read_compressed_bitmap` to read its separate payload.
     pub fn compressed(&self) -> Option<&CompressedBitmap> {
         self.compressed.as_ref()
     }

@@ -34,28 +34,34 @@ fn bake_reports_cover_keyed_inline_disabled_and_exact_geometry_and_regenerate_id
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     fixture(root);
+    fs::copy(root.join("a,\"mesh.toml"), root.join("a,alias.toml")).unwrap();
     let output = root.join("review.pak");
     let report = output.with_extension("mesh-lods.csv");
     let diagnostics = output.with_extension("mesh-lod-diagnostics.csv");
     PakBuf::bake_with_dir_without_cargo_watches(root.join("pak.toml"), &output, root).unwrap();
     let expected = fs::read(&report).unwrap();
     let expected_diagnostics = fs::read(&diagnostics).unwrap();
-    let text = String::from_utf8(expected.clone()).unwrap();
-    assert!(text.contains("\"a,\"\"mesh\""));
+    let text = std::str::from_utf8(&expected).unwrap();
+    let diagnostic_text = std::str::from_utf8(&expected_diagnostics).unwrap();
+    for csv in [text, diagnostic_text] {
+        assert!(csv.starts_with("mesh-key,mesh-hash,primitive,"));
+    }
     assert!(text.contains(pak::buf::MESH_LOD_PRODUCER));
     assert!(text.contains("source-only"));
     assert!(text.contains("group-size = 4"));
     let mut pak = PakBuf::open(&output).unwrap();
     let mut expected_rows = 0;
-    let scene = pak.read_scene("scene").unwrap();
-    let ids = [
-        pak.mesh_id("a,\"mesh").unwrap(),
-        pak.mesh_id("off").unwrap(),
-        scene.refs().next().unwrap().mesh().unwrap(),
-    ];
-    assert_eq!(pak.mesh_count(), ids.len());
-    for (id, mesh_id) in ids.into_iter().enumerate() {
-        let mesh = pak.read_mesh_id(mesh_id).unwrap();
+    let scene = pak.read_scene(pak.scene("scene").unwrap()).unwrap();
+    let named = pak.mesh("a,\"mesh").unwrap();
+    assert_eq!(pak.mesh("a,alias"), Some(named));
+    assert_eq!(pak.mesh_count(), 3);
+    for (csv_name, key) in [
+        ("\"a,\"\"mesh\"", named),
+        ("\"a,alias\"", named),
+        ("off", pak.mesh("off").unwrap()),
+        ("", scene.refs().next().unwrap().mesh().unwrap()),
+    ] {
+        let mesh = pak.read_mesh(key).unwrap();
         expected_rows += mesh
             .primitives()
             .iter()
@@ -67,7 +73,19 @@ fn bake_reports_cover_keyed_inline_disabled_and_exact_geometry_and_regenerate_id
                     .sum::<usize>()
             })
             .sum::<usize>();
-        assert!(text.contains(&format!(",{id},0,")));
+        let prefix = format!("{csv_name},{:016x},0,", key.hash_value());
+        assert!(
+            text.lines().any(|line| line.starts_with(&prefix)),
+            "{prefix}"
+        );
+        if !mesh.primitives()[0].lod_sets().is_empty() {
+            assert!(
+                diagnostic_text
+                    .lines()
+                    .any(|line| line.starts_with(&prefix)),
+                "{prefix}"
+            );
+        }
     }
     assert_eq!(
         text.matches(",base,source,").count()
@@ -75,10 +93,6 @@ fn bake_reports_cover_keyed_inline_disabled_and_exact_geometry_and_regenerate_id
             + text.matches(",AttributeWeightedAbsolute,").count()
             + text.matches(",SourceOnly,").count(),
         expected_rows
-    );
-    assert!(
-        text.lines().any(|line| line.starts_with(",2,0,")),
-        "inline-only mesh must have a numeric ID and empty key"
     );
     let archive = fs::read(&output).unwrap();
     let repeated = root.join("repeated.pak");
@@ -170,7 +184,9 @@ fn report_failure_preserves_existing_archive_and_does_not_publish_new_archive() 
                 let mut pak = PakBuf::open(&output).unwrap();
                 assert!(pak.validate_hash().unwrap());
                 assert!(
-                    pak.read_mesh("off").unwrap().primitives()[0]
+                    pak.read_mesh(pak.mesh("off").unwrap())
+                        .unwrap()
+                        .primitives()[0]
                         .lod_sets()
                         .is_empty()
                 );
@@ -182,7 +198,9 @@ fn report_failure_preserves_existing_archive_and_does_not_publish_new_archive() 
             let mut pak = PakBuf::open(&output).unwrap();
             assert!(pak.validate_hash().unwrap());
             assert_eq!(
-                pak.read_mesh("off").unwrap().primitives()[0]
+                pak.read_mesh(pak.mesh("off").unwrap())
+                    .unwrap()
+                    .primitives()[0]
                     .lod_sets()
                     .len(),
                 1
@@ -297,7 +315,8 @@ fn empty_mesh_report_records_unsupported_primitive_outcome() {
     .unwrap();
     let output = root.join("empty.pak");
     PakBuf::bake(root.join("pak.toml"), &output).unwrap();
+    let key = PakBuf::open(&output).unwrap().mesh("point.gltf").unwrap();
     let text = fs::read_to_string(output.with_extension("mesh-lods.csv")).unwrap();
-    assert!(text.contains("point.gltf,0,,,base,source,"));
+    assert!(text.contains(&format!("point.gltf,{key},,,base,source,")));
     assert!(text.contains("no-supported-triangle-primitives"));
 }

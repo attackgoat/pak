@@ -1,10 +1,11 @@
 #![cfg(feature = "bake")]
 
 use {
-    pak::{Pak, PakBuf, bitmap::BitmapFormat},
+    pak::{AssetKey, Pak as _, PakBuf, bitmap::BitmapFormat},
     std::{
+        collections::BTreeMap,
         fs,
-        io::{Cursor, Error, Read},
+        io::{Cursor, Error, Read as _},
         path::PathBuf,
         process::Command,
         sync::LazyLock,
@@ -12,7 +13,7 @@ use {
 };
 
 #[cfg(debug_assertions)]
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Seek as _, SeekFrom, Write as _};
 
 static ROOT: LazyLock<PathBuf> = LazyLock::new(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
 
@@ -59,6 +60,10 @@ fn named_sidecar_round_trips_blob_and_bitmap() -> Result<(), Error> {
     let filenames = pak.segment_file_names().collect::<Vec<_>>();
     assert_eq!(filenames.len(), 1);
     assert_eq!(
+        &fs::read(destination.with_file_name(filenames[0]))?[..20],
+        b"ATTACKGOAT-SEG-V1.2 "
+    );
+    assert_eq!(
         filenames[0],
         sidecars(&destination, "media")?[0]
             .file_name()
@@ -67,8 +72,14 @@ fn named_sidecar_round_trips_blob_and_bitmap() -> Result<(), Error> {
             .unwrap()
     );
     assert!(pak.validate_hash()?);
-    assert_eq!(pak.read_blob("payload.bin")?, b"sidecar blob");
-    assert_eq!(pak.read_bitmap("image.png")?.format(), BitmapFormat::Rgb);
+    assert_eq!(
+        pak.read_blob(pak.blob("payload.bin").unwrap())?,
+        b"sidecar blob"
+    );
+    assert_eq!(
+        pak.read_bitmap(pak.bitmap("image.png").unwrap())?.format(),
+        BitmapFormat::Rgb
+    );
 
     let bytes: &'static [u8] = Box::leak(fs::read(&destination)?.into_boxed_slice());
     let error = PakBuf::from_stream(Cursor::new(bytes)).unwrap_err();
@@ -97,7 +108,10 @@ fn root_can_be_renamed_without_renaming_sidecars() -> Result<(), Error> {
         pak.segment_file_names().collect::<Vec<_>>(),
         [expected_filename]
     );
-    assert_eq!(pak.read_blob("payload.bin")?, b"sidecar blob");
+    assert_eq!(
+        pak.read_blob(pak.blob("payload.bin").unwrap())?,
+        b"sidecar blob"
+    );
 
     fs::remove_dir_all(renamed.parent().unwrap())?;
     Ok(())
@@ -240,6 +254,7 @@ fn generation_sidecars_are_reused_and_open_handles_keep_their_snapshot() -> Resu
     let first_sidecar = sidecars(&destination, "media")?.pop().unwrap();
     let first_bytes = fs::read(&first_sidecar)?;
     let mut old = PakBuf::open(&destination)?;
+    let key = old.blob("payload.bin").unwrap();
 
     PakBuf::bake(&manifest, &destination).unwrap();
     assert_eq!(sidecars(&destination, "media")?, [first_sidecar.clone()]);
@@ -252,15 +267,16 @@ fn generation_sidecars_are_reused_and_open_handles_keep_their_snapshot() -> Resu
     PakBuf::bake(&manifest, &destination).unwrap();
     assert_eq!(sidecars(&destination, "media")?.len(), 2);
 
-    assert_eq!(old.read_blob("payload.bin")?, b"sidecar blob");
-    let mut old_stream = old.stream_blob("payload.bin")?;
+    assert_eq!(old.read_blob(key)?, b"sidecar blob");
+    let mut old_stream = old.stream_blob(key)?;
     let mut old_bytes = Vec::new();
     old_stream.read_to_end(&mut old_bytes)?;
     assert_eq!(old_bytes, b"sidecar blob");
     assert!(old.validate_hash()?);
 
     let mut new = PakBuf::open(&destination)?;
-    assert_eq!(new.read_blob("payload.bin")?, b"new generation");
+    assert_eq!(new.blob("payload.bin"), Some(key));
+    assert_eq!(new.read_blob(key)?, b"new generation");
 
     fs::remove_dir_all(destination.parent().unwrap())?;
     Ok(())
@@ -351,32 +367,32 @@ fn cargo_profile_controls_layout_without_changing_assets() -> Result<(), Error> 
             .count();
         assert_eq!(sidecars, if debug_bake { 2 } else { 0 });
 
-        let mut keys = pak.keys().map(str::to_owned).collect::<Vec<_>>();
-        keys.sort();
-        let bitmap = pak.read_bitmap("image.png")?;
+        let entries = pak
+            .entries()
+            .map(|(name, key)| (name.to_owned(), key))
+            .collect::<BTreeMap<_, _>>();
+        let image = pak.bitmap("image.png").unwrap();
+        let payload = pak.blob("payload.bin").unwrap();
+        assert_eq!(entries["image.png"], AssetKey::Bitmap(image));
+        assert_eq!(entries["payload.bin"], AssetKey::Blob(payload));
+        let bitmap = pak.read_bitmap(image)?;
         assert_eq!(bitmap.format(), BitmapFormat::Rgb);
-        let snapshot = (
-            keys,
-            pak.blob_id("payload.bin"),
-            pak.bitmap_id("image.png"),
-            pak.read_blob("compressed.bin")?,
-            bitmap.pixels().to_vec(),
-        );
+        let compressed = pak.blob("compressed.bin").unwrap();
+        let snapshot = (entries, pak.read_blob(compressed)?, bitmap.pixels().to_vec());
         if let Some(expected) = &expected {
             assert_eq!(&snapshot, expected);
         } else {
             expected = Some(snapshot);
         }
         let mut uncompressed = Vec::new();
-        pak.stream_blob("payload.bin")?
-            .read_to_end(&mut uncompressed)?;
+        pak.stream_blob(payload)?.read_to_end(&mut uncompressed)?;
         assert_eq!(uncompressed, b"sidecar blob");
-        assert!(pak.stream_blob("compressed.bin").is_err());
+        assert!(pak.stream_blob(compressed).is_err());
 
         if !debug_bake {
             let bytes: &'static [u8] = Box::leak(fs::read(&destination)?.into_boxed_slice());
             let mut standalone = PakBuf::from_stream(Cursor::new(bytes))?;
-            assert_eq!(standalone.read_blob("payload.bin")?, b"sidecar blob");
+            assert_eq!(standalone.read_blob(payload)?, b"sidecar blob");
         }
         fs::remove_dir_all(root)?;
     }

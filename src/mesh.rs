@@ -8,7 +8,7 @@ pub use group::{
 use {
     super::{Mat4, index::IndexBuffer},
     crate::{
-        BlobId,
+        BlobKey,
         scene::{DataMap, DataRef},
     },
     anyhow::{Context, ensure},
@@ -522,7 +522,7 @@ impl<'de> Deserialize<'de> for LodSet {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Mesh {
-    blob: Option<BlobId>,
+    blob: Option<BlobKey>,
     pub data: DataMap,
     primitives: Vec<Primitive>,
     skin: Option<Skin>,
@@ -542,7 +542,7 @@ impl Mesh {
         Ok(res)
     }
 
-    pub fn blob(&self) -> Option<BlobId> {
+    pub fn blob(&self) -> Option<BlobKey> {
         self.blob
     }
 
@@ -630,8 +630,8 @@ impl Mesh {
         Ok(())
     }
 
-    pub fn set_blob(&mut self, id: BlobId) {
-        self.blob = Some(id);
+    pub fn set_blob(&mut self, key: BlobKey) {
+        self.blob = Some(key);
     }
 
     pub fn skin(&self) -> Option<&Skin> {
@@ -651,7 +651,7 @@ impl<'de> Deserialize<'de> for Mesh {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct MeshData {
-            blob: Option<BlobId>,
+            blob: Option<BlobKey>,
             data: DataMap,
             primitives: Vec<Primitive>,
             skin: Option<Skin>,

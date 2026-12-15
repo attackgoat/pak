@@ -1,11 +1,12 @@
 use {
     super::{
-        super::compression::Compression, Asset, CargoWatches, anim::BakedAnimation,
-        content::AnimationCompression,
+        super::compression::Compression, anim::BakedAnimation, content::AnimationCompression,
+        identity,
     },
     crate::{
-        AnimationData, AnimationId, BitmapData, BitmapFontId, BitmapId, BlobId, Data, DataRange,
-        DataRef, Id, MaterialId, MaterialInfo, MeshId, OpacityMicromapId, SceneId, SegmentMeta,
+        AnimationData, AnimationKey, BitmapData, BitmapFontKey, BitmapKey, BlobKey, Data,
+        DataRange, DataRef, MaterialInfo, MaterialKey, MeshKey, OpacityMicromapPayloadKey,
+        SceneKey, SegmentMeta,
         bitmap::{Bitmap, BitmapInfo},
         bitmap_font::BitmapFont,
         mesh::Mesh,
@@ -14,17 +15,13 @@ use {
         scene::Scene,
     },
     anyhow::bail,
-    parking_lot::Mutex,
     serde::{Serialize, de::DeserializeOwned},
     std::{
-        collections::HashMap,
+        collections::{HashMap, hash_map::Entry},
         fs::{File, OpenOptions, create_dir, remove_dir_all},
         io::{Error, ErrorKind, Read, Seek, SeekFrom, Write, copy},
         path::{Path, PathBuf},
-        sync::{
-            Arc,
-            atomic::{AtomicU64, Ordering},
-        },
+        sync::atomic::{AtomicU64, Ordering},
     },
     tempfile::NamedTempFile,
 };
@@ -43,7 +40,7 @@ pub(super) struct StoragePolicy {
 }
 
 impl StoragePolicy {
-    fn has_same_encoding(self, other: Self) -> bool {
+    pub(super) fn has_same_encoding(self, other: Self) -> bool {
         self.animation == other.animation
             && self.compression == other.compression
             && self.texture_compression == other.texture_compression
@@ -52,27 +49,12 @@ impl StoragePolicy {
 
 #[derive(Default)]
 pub struct Writer {
-    pub(super) cargo_watches: CargoWatches,
-    pub(super) lod: super::mesh::lod::LodSettings,
-    pub(super) default_lods: Box<[super::mesh::lod::LodRequest]>,
-    pub(super) default_source_lods: bool,
-    pub(super) mesh_lod_requests: Option<super::MeshLodRequests>,
-    pub(super) mesh_sources: super::mesh_source::MeshSourceCache,
     header_compression: Option<Compression>,
-    active_policy: StoragePolicy,
-    direct_policies: HashMap<Asset, StoragePolicy>,
-    ctx: HashMap<Asset, AssetEntry>,
     segment_names: Vec<String>,
-    mesh_policies: Vec<StoragePolicy>,
+    mesh_policies: HashMap<MeshKey, StoragePolicy>,
     mesh_spool: Option<Spool>,
     spool: Option<Spool>,
-    data: Data,
-}
-
-#[derive(Clone, Copy)]
-struct AssetEntry {
-    id: Id,
-    policy: StoragePolicy,
+    pub(super) data: Data,
 }
 
 struct Spool {
@@ -221,10 +203,10 @@ impl Drop for Spool {
 impl Writer {
     pub fn push_animation(
         &mut self,
+        key: AnimationKey,
         animation: BakedAnimation,
         mut policy: StoragePolicy,
-    ) -> Result<AnimationId, Error> {
-        let id = AnimationId(self.data.anims.len());
+    ) -> Result<(), Error> {
         let data = match animation {
             BakedAnimation::Channels(channels) => {
                 AnimationData::Channels(self.spool_range(&channels, policy)?)
@@ -234,29 +216,25 @@ impl Writer {
                 AnimationData::Compressed(self.spool_range(&clip, policy)?)
             }
         };
-        self.data.anims.push(data);
-
-        Ok(id)
+        self.data.anims.insert(key, data)
     }
 
     pub fn push_bitmap_font(
         &mut self,
+        key: BitmapFontKey,
         bitmap_font: BitmapFont,
         policy: StoragePolicy,
-    ) -> Result<BitmapFontId, Error> {
-        let id = BitmapFontId(self.data.bitmap_fonts.len());
+    ) -> Result<(), Error> {
         let data = self.spool(&bitmap_font, policy)?;
-        self.data.bitmap_fonts.push(data);
-
-        Ok(id)
+        self.data.bitmap_fonts.insert(key, data)
     }
 
     pub fn push_bitmap(
         &mut self,
+        key: BitmapKey,
         bitmap: Bitmap,
         policy: StoragePolicy,
-    ) -> Result<BitmapId, Error> {
-        let id = BitmapId(self.data.bitmaps.len());
+    ) -> Result<(), Error> {
         let info = BitmapInfo::new(&bitmap);
         let (raw, compressed) = bitmap.into_variants();
         let raw = self.spool(&raw, policy)?;
@@ -272,52 +250,53 @@ impl Writer {
                 )
             })
             .transpose()?;
-        self.data.bitmaps.push(BitmapData {
-            info,
-            raw,
-            compressed,
-        });
-
-        Ok(id)
+        self.data.bitmaps.insert(
+            key,
+            BitmapData {
+                info,
+                raw,
+                compressed,
+            },
+        )
     }
 
-    pub fn push_blob(&mut self, blob: Vec<u8>, policy: StoragePolicy) -> Result<BlobId, Error> {
-        let id = BlobId(self.data.blobs.len());
+    pub fn push_blob(
+        &mut self,
+        key: BlobKey,
+        blob: Vec<u8>,
+        policy: StoragePolicy,
+    ) -> Result<(), Error> {
         let data = self.spool(&blob, policy)?;
-        self.data.blobs.push(data);
-
-        Ok(id)
+        self.data.blobs.insert(key, data)
     }
 
-    pub fn push_material(&mut self, info: MaterialInfo) -> MaterialId {
-        let id = MaterialId(self.data.materials.len());
-        self.data.materials.push(info);
-
-        id
+    pub fn push_material(&mut self, key: MaterialKey, info: MaterialInfo) -> Result<(), Error> {
+        self.data.materials.insert(key, info)
     }
 
-    pub fn push_mesh(&mut self, mesh: Mesh, policy: StoragePolicy) -> Result<MeshId, Error> {
+    pub fn push_mesh(
+        &mut self,
+        key: MeshKey,
+        mesh: Mesh,
+        policy: StoragePolicy,
+    ) -> Result<(), Error> {
         mesh.validate()
             .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
-        let id = MeshId(self.data.meshes.len());
         // Keep unfinished meshes out of archive payloads until the metadata hook has run.
         std::mem::swap(&mut self.spool, &mut self.mesh_spool);
         let data = self.spool(&mesh, policy);
         std::mem::swap(&mut self.spool, &mut self.mesh_spool);
-        let data = data?;
-        self.data.meshes.push(data);
-        self.mesh_policies.push(policy);
-
-        Ok(id)
+        self.data.meshes.insert(key, data?)?;
+        self.mesh_policies.insert(key, policy);
+        Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn push_opacity_micromap(
         &mut self,
         key: OpacityMicromapKey,
         payload: OpacityMicromap,
         policy: StoragePolicy,
-    ) -> Result<OpacityMicromapId, Error> {
+    ) -> Result<OpacityMicromapPayloadKey, Error> {
         payload
             .validate()
             .map_err(|message| Error::new(ErrorKind::InvalidInput, message))?;
@@ -332,21 +311,39 @@ impl Writer {
                 "opacity micromap keys must be pushed in strictly sorted order",
             ));
         }
-        let id = OpacityMicromapId(self.data.opacity_micromaps.len());
+        let payload_key = identity::opacity_micromap_key(key);
+        if self.data.opacity_micromaps.get(payload_key).is_some() {
+            let other = self
+                .data
+                .opacity_micromap_infos
+                .iter()
+                .find(|info| info.payload == payload_key)
+                .expect("each micromap has a source");
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "opacity micromap hash collision for {payload_key}: {:?} and {key:?}",
+                    other.key
+                ),
+            ));
+        }
         let data = self.spool(&payload, policy)?;
-        self.data.opacity_micromaps.push(data);
-        self.data
-            .opacity_micromap_infos
-            .push(OpacityMicromapInfo { key, payload: id });
-        Ok(id)
+        self.data.opacity_micromaps.insert(payload_key, data)?;
+        self.data.opacity_micromap_infos.push(OpacityMicromapInfo {
+            key,
+            payload: payload_key,
+        });
+        Ok(payload_key)
     }
 
-    pub fn push_scene(&mut self, scene: Scene, policy: StoragePolicy) -> Result<SceneId, Error> {
-        let id = SceneId(self.data.scenes.len());
+    pub fn push_scene(
+        &mut self,
+        key: SceneKey,
+        scene: Scene,
+        policy: StoragePolicy,
+    ) -> Result<(), Error> {
         let data = self.spool(&scene, policy)?;
-        self.data.scenes.push(data);
-
-        Ok(id)
+        self.data.scenes.insert(key, data)
     }
 
     #[allow(dead_code)]
@@ -366,106 +363,6 @@ impl Writer {
         }
         self.segment_names = names;
         Ok(())
-    }
-
-    pub(super) fn register_direct_policy(
-        &mut self,
-        asset: Asset,
-        policy: StoragePolicy,
-    ) -> anyhow::Result<()> {
-        if let Some(existing) = self.direct_policies.get(&asset) {
-            if !existing.has_same_encoding(policy) {
-                bail!(
-                    "asset {asset:?} is directly declared with conflicting storage policies: {existing:?} and {policy:?}"
-                );
-            }
-            return Ok(());
-        }
-        self.direct_policies.insert(asset, policy);
-        Ok(())
-    }
-
-    pub(super) fn set_active_policy(&mut self, policy: StoragePolicy) {
-        self.active_policy = policy;
-    }
-
-    pub(super) fn policy_for(&self, asset: &Asset) -> StoragePolicy {
-        self.direct_policies
-            .get(asset)
-            .copied()
-            .unwrap_or(self.active_policy)
-    }
-
-    pub(super) fn with_asset_policy<T>(
-        writer: &Arc<Mutex<Self>>,
-        asset: &Asset,
-        bake_dependencies: impl FnOnce() -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let previous = {
-            let mut writer = writer.lock();
-            let policy = writer.policy_for(asset);
-            std::mem::replace(&mut writer.active_policy, policy)
-        };
-        let result = bake_dependencies();
-        writer.lock().active_policy = previous;
-        result
-    }
-
-    pub(super) fn asset_id(
-        &mut self,
-        asset: &Asset,
-        key: Option<&str>,
-    ) -> anyhow::Result<Option<Id>> {
-        let requested = self.policy_for(asset);
-        let Some(entry) = self.ctx.get(asset).copied() else {
-            return Ok(None);
-        };
-        // Debug segment placement must not duplicate shared assets or create policy conflicts.
-        if !entry.policy.has_same_encoding(requested) {
-            bail!(
-                "asset {asset:?} was requested with conflicting inherited storage policies: {:?} and {:?}",
-                entry.policy,
-                requested,
-            );
-        }
-        if let Some(key) = key {
-            self.add_alias(key.to_owned(), entry.id)?;
-        }
-        Ok(Some(entry.id))
-    }
-
-    pub(super) fn commit_asset(
-        &mut self,
-        asset: Asset,
-        id: impl Into<Id>,
-        key: Option<String>,
-    ) -> anyhow::Result<()> {
-        let id = id.into();
-        let policy = self.policy_for(&asset);
-        if let Some(existing) = self.ctx.insert(asset.clone(), AssetEntry { id, policy })
-            && (existing.id != id || existing.policy != policy)
-        {
-            bail!("asset {asset:?} committed more than once with different IDs or policies");
-        }
-        if let Some(key) = key {
-            self.add_alias(key, id)?;
-        }
-        Ok(())
-    }
-
-    fn add_alias(&mut self, key: String, id: Id) -> anyhow::Result<()> {
-        if let Some(existing) = self.data.ids.get(&key) {
-            if *existing != id {
-                bail!("pak key {key:?} maps to two different asset IDs");
-            }
-        } else {
-            self.data.ids.insert(key, id);
-        }
-        Ok(())
-    }
-
-    pub(super) fn texture_compression(&self) -> bool {
-        self.active_policy.texture_compression
     }
 
     pub fn write(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
@@ -551,24 +448,25 @@ impl Writer {
 
         let batch_size = baker.as_deref().map_or(1, |baker| baker.mesh_batch_size());
         anyhow::ensure!(batch_size > 0, "mesh batch size must be positive");
-        for first_index in (0..self.data.meshes.len()).step_by(batch_size) {
-            let end = first_index
-                .saturating_add(batch_size)
-                .min(self.data.meshes.len());
-            let mut meshes = (first_index..end)
-                .map(|idx| spool.read::<Mesh>(&self.data.meshes[idx].data_range()?))
-                .collect::<Result<Vec<_>, _>>()?;
+        let keys: Vec<_> = self.data.meshes.keys().collect();
+        for batch in keys.chunks(batch_size) {
+            let mut meshes = batch
+                .iter()
+                .map(|&key| {
+                    let source = self.data.meshes.require(key, "mesh")?;
+                    spool.read::<Mesh>(&source.data_range()?)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
             if let Some(baker) = baker.as_deref_mut() {
-                baker.bake_meshes(first_index, &mut meshes)?;
+                baker.bake_meshes(batch, &mut meshes)?;
             }
 
-            for (offset, mesh) in meshes.iter().enumerate() {
+            for (&key, mesh) in batch.iter().zip(&meshes) {
                 mesh.validate()?;
-                let idx = first_index + offset;
-                self.data.meshes[idx] = self.spool(mesh, self.mesh_policies[idx])?;
+                let data = self.spool(mesh, self.mesh_policies[&key])?;
+                *self.data.meshes.get_mut(key).expect("known mesh") = data;
             }
         }
-
         Ok(())
     }
 
@@ -580,35 +478,32 @@ impl Writer {
 
         let mut candidates = std::collections::BTreeSet::new();
         // Keep only primitive material slots; decoded meshes can be large and refs repeat them.
-        let mut material_slots_by_mesh: Vec<Option<Box<[usize]>>> =
-            vec![None; self.data.meshes.len()];
-        for scene in self.data.scenes.clone() {
+        let mut material_slots_by_mesh = HashMap::<MeshKey, Box<[usize]>>::new();
+        for scene in self.data.scenes.values().cloned().collect::<Vec<_>>() {
             let scene: Scene = self.read_spooled(&scene)?;
             for reference in scene.refs() {
-                let Some(mesh_id) = reference.mesh() else {
+                let Some(mesh_key) = reference.mesh() else {
                     continue;
                 };
-                let Some(material_slots) = material_slots_by_mesh.get_mut(mesh_id.0) else {
-                    continue;
+                let slots = match material_slots_by_mesh.entry(mesh_key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let source = self.data.meshes.require(mesh_key, "scene mesh")?.clone();
+                        let mesh: Mesh = self.read_spooled(&source)?;
+                        entry.insert(
+                            mesh.primitives()
+                                .iter()
+                                .map(|primitive| primitive.material() as usize)
+                                .collect(),
+                        )
+                    }
                 };
-                if material_slots.is_none() {
-                    let mesh = self.data.meshes[mesh_id.0].clone();
-                    let mesh: Mesh = self.read_spooled(&mesh)?;
-                    *material_slots = Some(
-                        mesh.primitives()
-                            .iter()
-                            .map(|primitive| primitive.material() as usize)
-                            .collect(),
-                    );
-                }
-                for (primitive_index, &material_slot) in
-                    material_slots.as_deref().unwrap().iter().enumerate()
-                {
+                for (primitive_index, &material_slot) in slots.iter().enumerate() {
                     let Some(material) = reference.materials().get(material_slot).copied() else {
                         continue;
                     };
                     candidates.insert((
-                        mesh_id,
+                        mesh_key,
                         u32::try_from(primitive_index).map_err(|_| {
                             anyhow::anyhow!("mesh contains too many primitives for derived assets")
                         })?,
@@ -619,20 +514,20 @@ impl Writer {
         }
 
         let mut outputs = Vec::new();
-        let mut cached_mesh: Option<(MeshId, Mesh)> = None;
-        for (mesh_id, primitive_index, material_id) in candidates {
-            let Some(material) = self.data.materials.get(material_id.0) else {
+        let mut cached_mesh: Option<(MeshKey, Mesh)> = None;
+        for (mesh_key, primitive_index, material_key) in candidates {
+            let Some(material) = self.data.materials.get(material_key) else {
                 continue;
             };
             if !material.alpha_test {
                 continue;
             }
             let color = material.color;
-            if cached_mesh.as_ref().map(|(id, _)| *id) != Some(mesh_id) {
-                let Some(mesh) = self.data.meshes.get(mesh_id.0).cloned() else {
+            if cached_mesh.as_ref().map(|(key, _)| *key) != Some(mesh_key) {
+                let Some(mesh) = self.data.meshes.get(mesh_key).cloned() else {
                     continue;
                 };
-                cached_mesh = Some((mesh_id, self.read_spooled(&mesh)?));
+                cached_mesh = Some((mesh_key, self.read_spooled(&mesh)?));
             }
             let mesh = &cached_mesh.as_ref().unwrap().1;
             let Some(primitive) = mesh.primitives().get(primitive_index as usize) else {
@@ -643,7 +538,7 @@ impl Writer {
             let Some(texture0) = base.texture0() else {
                 continue;
             };
-            let Some(bitmap) = self.data.bitmaps.get(color.0) else {
+            let Some(bitmap) = self.data.bitmaps.get(color) else {
                 continue;
             };
             let Some(compressed) = bitmap.compressed.clone() else {
@@ -657,13 +552,13 @@ impl Writer {
             let candidate = super::DerivedAssetBakeCandidate {
                 alpha_bitmap: &compressed,
                 indices: indices.as_u32().into_boxed_slice(),
-                material: material_id,
-                mesh: mesh_id,
+                material: material_key,
+                mesh: mesh_key,
                 primitive: primitive_index,
                 texture0: texture0.collect(),
             };
             let policy =
-                self.mesh_policies.get(mesh_id.0).copied().ok_or_else(|| {
+                self.mesh_policies.get(&mesh_key).copied().ok_or_else(|| {
                     anyhow::anyhow!("derived asset source mesh policy is missing")
                 })?;
             for output in baker.bake(&candidate)? {
@@ -671,9 +566,9 @@ impl Writer {
                     bail!("derived asset source mip is out of bounds");
                 }
                 let key = OpacityMicromapKey {
-                    mesh: mesh_id,
+                    mesh: mesh_key,
                     primitive: primitive_index,
-                    material: material_id,
+                    material: material_key,
                     source_mip: output.source_mip,
                     recipe: output.recipe,
                 };
@@ -846,15 +741,7 @@ impl Writer {
         mut writer: &mut (impl Write + Seek),
         data: &mut Data,
     ) -> Result<(), Error> {
-        let magic_bytes = if data
-            .anims
-            .iter()
-            .any(|a| matches!(a, AnimationData::Compressed(_)))
-        {
-            *b"ATTACKGOAT-PAK-V1.12"
-        } else {
-            *b"ATTACKGOAT-PAK-V1.11"
-        };
+        let magic_bytes = *b"ATTACKGOAT-PAK-V1.13";
 
         // Write a known value so we can identify this file
         bincode::serde::encode_into_std_write(magic_bytes, &mut writer, bincode::config::legacy())
@@ -941,32 +828,32 @@ impl Writer {
             }
             Ok(())
         }
-        for animation in &mut data.anims {
+        for animation in data.anims.values_mut() {
             match animation {
                 AnimationData::Channels(range) | AnimationData::Compressed(range) => {
                     offset_range(range, base)?;
                 }
             }
         }
-        for bitmap in &mut data.bitmaps {
+        for bitmap in data.bitmaps.values_mut() {
             offset(&mut bitmap.raw, base)?;
             if let Some(data) = &mut bitmap.compressed {
                 offset(data, base)?;
             }
         }
-        for range in &mut data.blobs {
+        for range in data.blobs.values_mut() {
             offset(range, base)?;
         }
-        for range in &mut data.bitmap_fonts {
+        for range in data.bitmap_fonts.values_mut() {
             offset(range, base)?;
         }
-        for range in &mut data.meshes {
+        for range in data.meshes.values_mut() {
             offset(range, base)?;
         }
-        for range in &mut data.opacity_micromaps {
+        for range in data.opacity_micromaps.values_mut() {
             offset(range, base)?;
         }
-        for range in &mut data.scenes {
+        for range in data.scenes.values_mut() {
             offset(range, base)?;
         }
         Ok(())
@@ -1002,27 +889,29 @@ mod test {
         super::{StoragePolicy, Writer},
         crate::buf::{
             Asset, Canonicalize as _, DerivedAssetBakeCandidate, DerivedAssetBakeOutput,
-            DerivedAssetBaker, blob::BlobAsset, mesh::MeshAsset,
+            DerivedAssetBaker, Imports, Plan, mesh::MeshAsset,
         },
         crate::{
-            BlobId, MaterialId, MaterialInfo, MaterialParameterFlags, Pak as _, PakBuf,
+            BitmapKey, BlobKey, MaterialInfo, MaterialKey, MaterialParameterFlags, MeshKey,
+            Pak as _, PakBuf, SceneKey,
             bitmap::{
                 Bitmap, BitmapColor, BitmapCompression, BitmapFormat, CompressedBitmap,
                 CompressedMip,
             },
-            compression::{BrotliParams, Compression},
+            compression::Compression,
             index::IndexBuffer,
             mesh::{Geometry, Joint, Mesh, Primitive, Skin, VertexType},
             opacity_micromap::{OpacityMicromap, OpacityMicromapKey, OpacityMicromapRecipe},
             scene::{ReferenceData, Scene},
         },
-        parking_lot::Mutex,
-        std::{fs, io::ErrorKind, path::PathBuf, sync::Arc},
+        std::{fs, io::ErrorKind, path::PathBuf},
     };
 
-    fn asset() -> Asset {
-        Asset::Blob(BlobAsset::new(PathBuf::from("dependency.bin")))
-    }
+    const BITMAP: BitmapKey = BitmapKey::from_hash(0x1234);
+    const BLOB: BlobKey = BlobKey::from_hash(0x8080);
+    const MATERIAL: MaterialKey = MaterialKey::from_hash(0xabc);
+    const MESH: MeshKey = MeshKey::from_hash(0xdef);
+    const SCENE: SceneKey = SceneKey::from_hash(0x5555);
 
     fn policy(compression: Option<Compression>) -> StoragePolicy {
         StoragePolicy {
@@ -1037,9 +926,9 @@ mod test {
 
     fn opacity_micromap_key(recipe: u8) -> OpacityMicromapKey {
         OpacityMicromapKey {
-            mesh: crate::MeshId(0),
+            mesh: MESH,
             primitive: 0,
-            material: crate::MaterialId(0),
+            material: MATERIAL,
             source_mip: 0,
             recipe: OpacityMicromapRecipe([recipe; 32]),
         }
@@ -1073,10 +962,11 @@ mod test {
 
         let mut writer = Writer::default();
         writer
-            .push_mesh(Mesh::new(Vec::new(), None).unwrap(), policy(None))
+            .push_mesh(MESH, Mesh::new(Vec::new(), None).unwrap(), policy(None))
             .unwrap();
         writer
             .push_mesh(
+                MeshKey::from_hash(77),
                 Mesh::new(
                     vec![
                         Primitive::new(
@@ -1105,32 +995,28 @@ mod test {
         assert_eq!(baker.0, 2);
         assert!(writer.mesh_spool.is_none());
         assert_eq!(writer.spool.as_ref().unwrap().entries[&0].len(), 2);
-        for source in writer.data.meshes.clone() {
-            let mesh: Mesh = writer.read_spooled(&source).unwrap();
+        for source in writer.data.meshes.clone().values() {
+            let mesh: Mesh = writer.read_spooled(source).unwrap();
             assert!(mesh.data("visited").unwrap().expect_bool());
             assert!(mesh.blob().is_none());
         }
     }
 
     #[test]
-    fn mesh_batches_commit_in_id_order() {
-        struct Baker(Vec<(usize, usize)>);
+    fn mesh_batches_preserve_input_keys() {
+        struct Baker(Vec<Vec<MeshKey>>);
 
         impl DerivedAssetBaker for Baker {
             fn mesh_batch_size(&self) -> usize {
                 2
             }
 
-            fn bake_meshes(
-                &mut self,
-                first_index: usize,
-                meshes: &mut [Mesh],
-            ) -> anyhow::Result<()> {
-                self.0.push((first_index, meshes.len()));
-                for (offset, mesh) in meshes.iter_mut().enumerate() {
+            fn bake_meshes(&mut self, keys: &[MeshKey], meshes: &mut [Mesh]) -> anyhow::Result<()> {
+                self.0.push(keys.to_vec());
+                for (key, mesh) in keys.iter().zip(meshes) {
                     mesh.data.insert(
-                        "mesh-index",
-                        crate::scene::DataData::Number((first_index + offset) as i32),
+                        "mesh-key",
+                        crate::scene::DataData::Number(key.hash_value() as i32),
                     );
                 }
                 Ok(())
@@ -1145,17 +1031,22 @@ mod test {
         }
 
         let mut writer = Writer::default();
-        for _ in 0..5 {
+        let keys = [77, 5, 29, 40, 36].map(MeshKey::from_hash);
+        for key in keys {
             writer
-                .push_mesh(Mesh::new(Vec::new(), None).unwrap(), policy(None))
+                .push_mesh(key, Mesh::new(Vec::new(), None).unwrap(), policy(None))
                 .unwrap();
         }
         let mut baker = Baker(Vec::new());
         writer.bake_derived_assets(&mut baker).unwrap();
-        assert_eq!(baker.0, [(0, 2), (2, 2), (4, 1)]);
-        for (idx, source) in writer.data.meshes.clone().iter().enumerate() {
-            let mesh: Mesh = writer.read_spooled(source).unwrap();
-            assert_eq!(mesh.data("mesh-index").unwrap().expect_i32(), idx as i32);
+        assert_eq!(baker.0, [&keys[..2], &keys[2..4], &keys[4..]]);
+        for key in keys {
+            let source = writer.data.meshes.get(key).unwrap().clone();
+            let mesh: Mesh = writer.read_spooled(&source).unwrap();
+            assert_eq!(
+                mesh.data("mesh-key").unwrap().expect_i32(),
+                key.hash_value() as i32
+            );
         }
     }
 
@@ -1165,9 +1056,9 @@ mod test {
             candidate: &DerivedAssetBakeCandidate<'_>,
         ) -> anyhow::Result<Box<[DerivedAssetBakeOutput]>> {
             self.calls += 1;
-            assert_eq!(candidate.mesh, crate::MeshId(0));
+            assert_eq!(candidate.mesh, MESH);
             assert_eq!(candidate.primitive, 0);
-            assert_eq!(candidate.material, crate::MaterialId(0));
+            assert_eq!(candidate.material, MATERIAL);
             assert_eq!(candidate.indices.as_ref(), self.base.indices().as_u32());
             assert_eq!(
                 candidate.texture0.as_ref(),
@@ -1194,117 +1085,6 @@ mod test {
     }
 
     #[test]
-    fn direct_assets_keep_the_first_debug_segment() {
-        let mut writer = Writer::default();
-        let asset = asset();
-        let first = StoragePolicy {
-            segment: 1,
-            ..policy(None)
-        };
-        let second = StoragePolicy {
-            segment: 2,
-            ..first
-        };
-        writer.register_direct_policy(asset.clone(), first).unwrap();
-        writer
-            .register_direct_policy(asset.clone(), second)
-            .unwrap();
-        assert_eq!(writer.policy_for(&asset), first);
-        for conflicting in [
-            StoragePolicy {
-                compression: Some(Compression::Snap),
-                ..second
-            },
-            StoragePolicy {
-                texture_compression: true,
-                ..second
-            },
-        ] {
-            assert!(
-                writer
-                    .register_direct_policy(asset.clone(), conflicting)
-                    .is_err()
-            );
-            assert_eq!(writer.policy_for(&asset), first);
-        }
-    }
-
-    #[test]
-    fn shared_dependencies_reuse_the_first_debug_segment() {
-        let mut writer = Writer::default();
-        writer
-            .set_segments(vec!["first".to_owned(), "second".to_owned()])
-            .unwrap();
-        let asset = asset();
-        let first = StoragePolicy {
-            segment: 1,
-            ..policy(None)
-        };
-        writer.set_active_policy(first);
-        let id = writer.push_blob(vec![1], first).unwrap();
-        writer.commit_asset(asset.clone(), id, None).unwrap();
-        writer.set_active_policy(StoragePolicy {
-            segment: 2,
-            ..first
-        });
-        assert_eq!(
-            writer.asset_id(&asset, Some("shared")).unwrap(),
-            Some(id.into())
-        );
-        assert_eq!(writer.ctx[&asset].policy, first);
-        assert_eq!(writer.data.blobs.len(), 1);
-    }
-
-    #[test]
-    fn conflicting_inherited_dependency_policies_error() {
-        let mut writer = Writer::default();
-        let asset = asset();
-        writer.set_active_policy(policy(Some(Compression::Snap)));
-        let id = writer
-            .push_blob(vec![1], policy(Some(Compression::Snap)))
-            .unwrap();
-        writer.commit_asset(asset.clone(), id, None).unwrap();
-        writer.set_active_policy(policy(Some(Compression::Brotli(BrotliParams::default()))));
-
-        let error = writer.asset_id(&asset, None).unwrap_err().to_string();
-        assert!(error.contains("conflicting inherited storage policies"));
-    }
-
-    #[test]
-    fn late_explicit_asset_adds_alias_to_existing_id() {
-        let mut writer = Writer::default();
-        let asset = asset();
-        let id = writer.push_blob(vec![1], policy(None)).unwrap();
-        writer.commit_asset(asset.clone(), id, None).unwrap();
-
-        assert_eq!(
-            writer.asset_id(&asset, Some("explicit")).unwrap(),
-            Some(id.into())
-        );
-        assert_eq!(
-            writer.data.ids.get("explicit").copied(),
-            Some(BlobId(0).into())
-        );
-    }
-
-    #[test]
-    fn globally_known_direct_policy_wins_over_inherited_policy() {
-        let mut writer = Writer::default();
-        let asset = asset();
-        writer
-            .register_direct_policy(asset.clone(), policy(Some(Compression::Snap)))
-            .unwrap();
-        writer.set_active_policy(policy(Some(Compression::Brotli(BrotliParams::default()))));
-
-        assert_eq!(writer.policy_for(&asset), policy(Some(Compression::Snap)));
-        let id = writer
-            .push_blob(vec![1], policy(Some(Compression::Snap)))
-            .unwrap();
-        writer.commit_asset(asset.clone(), id, None).unwrap();
-        assert_eq!(writer.asset_id(&asset, None).unwrap(), Some(id.into()));
-    }
-
-    #[test]
     fn mesh_pack_defaults_preserve_raw_recipe_identity_and_dependency_policy() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -1326,7 +1106,7 @@ mod test {
             segment: 2,
             ..policy(None)
         };
-        let writer = Arc::new(Mutex::new(Writer {
+        let imports = Imports {
             default_lods: vec![
                 crate::buf::LodRequest {
                     layout: crate::mesh::VertexType::POSITION,
@@ -1338,39 +1118,37 @@ mod test {
                 },
             ]
             .into_boxed_slice(),
-            ..Writer::default()
-        }));
-        {
-            let mut writer = writer.lock();
-            writer
-                .set_segments(vec!["meshdata".to_owned(), "outer".to_owned()])
-                .unwrap();
-            writer
-                .register_direct_policy(asset.clone(), direct)
-                .unwrap();
-            writer.set_active_policy(inherited);
-        }
-        let id = recipe
-            .bake(&writer, root, Some(root.join("mesh.toml")))
+            ..Imports::default()
+        };
+        let mut writer = Writer::default();
+        writer
+            .set_segments(vec!["meshdata".to_owned(), "outer".to_owned()])
             .unwrap();
-        assert_eq!(
-            recipe
-                .bake(&writer, root, Some(root.join("alias.toml")))
-                .unwrap(),
-            id
-        );
+        let mut plan = Plan::new(root);
+        plan.declare(asset.clone(), &root.join("mesh.toml"), direct)
+            .unwrap();
+        let key = plan
+            .request(asset.clone(), Some(&root.join("alias.toml")), inherited)
+            .unwrap();
+        plan.bake(&imports, &mut writer).unwrap();
+        assert_eq!(key, asset.key(root).unwrap());
         assert!(recipe.lod_requests().is_empty());
-        let mut writer = writer.lock();
-        assert_eq!(writer.ctx[&asset].id, id.into());
-        assert_eq!(writer.ctx[&asset].policy, direct);
-        assert_eq!(writer.ctx.len(), 2, "one raw mesh identity and its blob");
-        assert_eq!(writer.data.ids["mesh"], writer.data.ids["alias"]);
-        assert_eq!(writer.mesh_policies, [direct]);
-        assert_eq!(writer.active_policy, inherited);
-        let blob_range = writer.data.blobs[0].data_range().unwrap();
+        assert_eq!(writer.data.aliases["mesh"], writer.data.aliases["alias"]);
+        let key = key.as_mesh().unwrap();
+        assert_eq!(writer.mesh_policies[&key], direct);
+        assert_eq!(writer.data.meshes.len(), 1);
+        assert_eq!(writer.data.blobs.len(), 1);
+        let blob_range = writer
+            .data
+            .blobs
+            .values()
+            .next()
+            .unwrap()
+            .data_range()
+            .unwrap();
         assert_eq!(blob_range.segment, direct.segment);
         assert_eq!(blob_range.compression, direct.compression);
-        let range = writer.data.meshes[id.0].data_range().unwrap();
+        let range = writer.data.meshes.get(key).unwrap().data_range().unwrap();
         let mesh: Mesh = writer.mesh_spool.as_mut().unwrap().read(&range).unwrap();
         assert!(
             mesh.primitives()
@@ -1380,23 +1158,14 @@ mod test {
     }
 
     #[test]
-    fn blob_and_bitmap_font_have_distinct_typed_identity() {
-        let mut writer = Writer::default();
-        let source = BlobAsset::new(PathBuf::from("font.fnt"));
-        let blob = Asset::Blob(source.clone());
-        let font = Asset::BitmapFont(source);
-        let id = writer.push_blob(vec![1], policy(None)).unwrap();
-        writer.commit_asset(blob, id, None).unwrap();
-
-        assert!(writer.asset_id(&font, None).unwrap().is_none());
-    }
-
-    #[test]
     fn pushed_payload_is_replaced_by_spooled_range() {
         let mut writer = Writer::default();
-        writer.push_blob(vec![7; 1024], policy(None)).unwrap();
+        writer.push_blob(BLOB, vec![7; 1024], policy(None)).unwrap();
 
-        assert!(matches!(writer.data.blobs[0], crate::DataRef::Ref(_)));
+        assert!(matches!(
+            writer.data.blobs.get(BLOB).unwrap(),
+            crate::DataRef::Ref(_)
+        ));
         assert!(writer.spool.is_some());
     }
 
@@ -1410,40 +1179,42 @@ mod test {
                 BitmapCompression::Bc3,
                 vec![CompressedMip::new(1, 1, vec![0; 16])],
             ));
-        let color = writer.push_bitmap(bitmap, policy(None)).unwrap();
-        writer.push_material(MaterialInfo {
-            alpha_test: true,
-            color,
-            emissive: None,
-            normal: None,
-            params: None,
-            params_used: MaterialParameterFlags::empty(),
-            data: Default::default(),
-        });
+        let color = BITMAP;
+        writer.push_bitmap(color, bitmap, policy(None)).unwrap();
         writer
-            .push_mesh(Mesh::new(Vec::new(), None).unwrap(), policy(None))
+            .push_material(
+                MATERIAL,
+                MaterialInfo {
+                    alpha_test: true,
+                    color,
+                    emissive: None,
+                    normal: None,
+                    params: None,
+                    params_used: MaterialParameterFlags::empty(),
+                    data: Default::default(),
+                },
+            )
+            .unwrap();
+        writer
+            .push_mesh(MESH, Mesh::new(Vec::new(), None).unwrap(), policy(None))
             .unwrap();
         let key = opacity_micromap_key(1);
         let expected = opacity_micromap();
-        let id = writer
+        let payload_key = writer
             .push_opacity_micromap(key, expected.clone(), policy(None))
             .unwrap();
 
         assert!(matches!(
-            writer.data.opacity_micromaps[0],
+            writer.data.opacity_micromaps.get(payload_key).unwrap(),
             crate::DataRef::Ref(_)
         ));
         writer.write(&destination).unwrap();
 
         let mut pak = PakBuf::open(destination).unwrap();
         assert_eq!(pak.opacity_micromap_infos()[0].key, key);
-        assert_eq!(pak.opacity_micromap_id(key), Some(id));
-        assert_eq!(pak.read_opacity_micromap(key).unwrap(), Some(expected));
-        assert!(
-            pak.read_opacity_micromap(opacity_micromap_key(2))
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(pak.opacity_micromap(key), Some(payload_key));
+        assert_eq!(pak.read_opacity_micromap(payload_key).unwrap(), expected);
+        assert!(pak.opacity_micromap(opacity_micromap_key(2)).is_none());
     }
 
     #[test]
@@ -1459,16 +1230,23 @@ mod test {
                     BitmapCompression::Bc3,
                     vec![CompressedMip::new(1, 1, vec![0; 16])],
                 ));
-            let color = writer.push_bitmap(bitmap, policy).unwrap();
-            let material = writer.push_material(MaterialInfo {
-                alpha_test: true,
-                color,
-                emissive: None,
-                normal: None,
-                params: None,
-                params_used: MaterialParameterFlags::empty(),
-                data: Default::default(),
-            });
+            let color = BITMAP;
+            writer.push_bitmap(color, bitmap, policy).unwrap();
+            let material = MATERIAL;
+            writer
+                .push_material(
+                    material,
+                    MaterialInfo {
+                        alpha_test: true,
+                        color,
+                        emissive: None,
+                        normal: None,
+                        params: None,
+                        params_used: MaterialParameterFlags::empty(),
+                        data: Default::default(),
+                    },
+                )
+                .unwrap();
             let mut primitive = Primitive::new(0, base.clone()).unwrap();
             if alternatives {
                 let asset: MeshAsset =
@@ -1483,8 +1261,9 @@ mod test {
             }
             assert_eq!(primitive.base(), &base);
             let expected = primitive.clone();
-            let mesh = writer
-                .push_mesh(Mesh::new(vec![primitive], None).unwrap(), policy)
+            let mesh = MESH;
+            writer
+                .push_mesh(mesh, Mesh::new(vec![primitive], None).unwrap(), policy)
                 .unwrap();
             let reference = ReferenceData {
                 materials: vec![material],
@@ -1493,6 +1272,7 @@ mod test {
             };
             writer
                 .push_scene(
+                    SCENE,
                     Scene::new(
                         [],
                         [
@@ -1521,12 +1301,12 @@ mod test {
             let destination = directory.path().join(format!("native-{alternatives}.pak"));
             writer.write(&destination).unwrap();
             let bytes = fs::read(&destination).unwrap();
-            assert_eq!(&bytes[..20], b"ATTACKGOAT-PAK-V1.11");
+            assert_eq!(&bytes[..20], b"ATTACKGOAT-PAK-V1.13");
             let mut pak = PakBuf::open(destination).unwrap();
-            let decoded = pak.read_mesh_id(mesh).unwrap();
+            let decoded = pak.read_mesh(mesh).unwrap();
             assert_eq!(decoded.primitives(), &[expected]);
             let key = pak.opacity_micromap_infos()[0].key;
-            let payload = pak.read_opacity_micromap(key).unwrap().unwrap();
+            let payload = pak.read_opacity_micromap(pak.opacity_micromap(key).unwrap()).unwrap();
             let output =
                 bincode::serde::encode_to_vec((key, payload), bincode::config::legacy()).unwrap();
             if let Some(previous) = previous {
@@ -1541,7 +1321,7 @@ mod test {
 
     #[test]
     fn repeated_mesh_preserves_material_bindings() {
-        struct Baker(Vec<MaterialId>);
+        struct Baker(Vec<MaterialKey>);
 
         impl DerivedAssetBaker for Baker {
             fn bake(
@@ -1554,8 +1334,10 @@ mod test {
         }
 
         let mut writer = Writer::default();
-        let color = writer
+        let color = BITMAP;
+        writer
             .push_bitmap(
+                color,
                 Bitmap::new(BitmapColor::Srgb, BitmapFormat::Rgba, 1, 1, [0; 4]).with_compressed(
                     CompressedBitmap::new(
                         BitmapCompression::Bc3,
@@ -1574,10 +1356,14 @@ mod test {
             params_used: MaterialParameterFlags::empty(),
             data: Default::default(),
         };
-        let first = writer.push_material(material.clone());
-        let second = writer.push_material(material);
-        let mesh = writer
+        let first = MATERIAL;
+        writer.push_material(first, material.clone()).unwrap();
+        let second = MaterialKey::from_hash(0xdead);
+        writer.push_material(second, material).unwrap();
+        let mesh = MESH;
+        writer
             .push_mesh(
+                mesh,
                 Mesh::new(
                     vec![Primitive::new(0, crate::mesh::test::grid(17, true)).unwrap()],
                     None,
@@ -1588,6 +1374,7 @@ mod test {
             .unwrap();
         writer
             .push_scene(
+                SCENE,
                 Scene::new(
                     [],
                     [first, second].map(|material| ReferenceData {
@@ -1635,15 +1422,21 @@ mod test {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("repeat.pak");
         let mut writer = Writer::default();
-        writer.push_blob(vec![7; 1024], policy(None)).unwrap();
-        let range = writer.data.blobs[0].data_range().unwrap();
+        writer.push_blob(BLOB, vec![7; 1024], policy(None)).unwrap();
+        let range = writer.data.blobs.get(BLOB).unwrap().data_range().unwrap();
 
         writer.write(&destination).unwrap();
         let first = fs::read(&destination).unwrap();
-        assert_eq!(writer.data.blobs[0].data_range().unwrap(), range);
+        assert_eq!(
+            writer.data.blobs.get(BLOB).unwrap().data_range().unwrap(),
+            range
+        );
         writer.write(&destination).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), first);
-        assert_eq!(writer.data.blobs[0].data_range().unwrap(), range);
+        assert_eq!(
+            writer.data.blobs.get(BLOB).unwrap().data_range().unwrap(),
+            range
+        );
     }
 
     #[cfg(unix)]
@@ -1652,7 +1445,7 @@ mod test {
         use std::os::unix::fs::PermissionsExt;
 
         let mut writer = Writer::default();
-        writer.push_blob(vec![1], policy(None)).unwrap();
+        writer.push_blob(BLOB, vec![1], policy(None)).unwrap();
         let spool = writer.spool.as_ref().unwrap();
         assert_eq!(
             fs::metadata(&spool.dir).unwrap().permissions().mode() & 0o777,

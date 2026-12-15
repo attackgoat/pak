@@ -1,17 +1,15 @@
 use {
     super::{
-        Asset, Canonicalize, Euler, Rotation, Writer, file_key, is_toml, material::MaterialAsset,
-        mesh::MeshAsset, parent,
+        Asset, Canonicalize, Euler, Plan, Rotation, is_toml, material::MaterialAsset,
+        mesh::MeshAsset, parent, writer::StoragePolicy,
     },
     crate::{
-        MaterialId, MeshId, SceneId,
+        MaterialKey, MeshKey,
         scene::{DataData, GeometryData, ReferenceData, Scene},
     },
     anyhow::Context,
     glam::{EulerRot, Quat, Vec3, vec3},
-    log::info,
     ordered_float::OrderedFloat,
-    parking_lot::Mutex,
     serde::{
         Deserialize, Deserializer,
         de::{Error, MapAccess, Visitor, value::MapAccessDeserializer},
@@ -22,10 +20,8 @@ use {
         marker::PhantomData,
         mem::size_of,
         path::{Path, PathBuf},
-        sync::Arc,
         thread,
     },
-    tokio::runtime::Runtime,
 };
 
 /// A reference to an asset or source file.
@@ -130,6 +126,17 @@ pub struct Geometry {
     data: Option<BTreeMap<String, Data>>,
 }
 
+super::identity::recipe_fields!(Geometry {
+    id,
+    euler,
+    indices,
+    rotation,
+    translation,
+    vertices,
+    tags,
+    data,
+});
+
 impl Geometry {
     /// An arbitrary collection of program-specific strings.
     #[allow(unused)]
@@ -196,160 +203,152 @@ pub struct SceneAsset {
     references: Option<Box<[Reference]>>,
 }
 
+super::identity::recipe_fields!(SceneAsset {
+    geometries,
+    references,
+});
+
+pub(super) struct Bindings {
+    materials: Vec<MaterialKey>,
+    mesh: Option<MeshKey>,
+}
+
 impl SceneAsset {
-    /// Reads and processes scene source files into an existing `.pak` file buffer.
-    pub fn bake(
-        &self,
-        rt: &Runtime,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-        path: impl AsRef<Path>,
-    ) -> anyhow::Result<SceneId> {
-        // Early-out if we have already baked this scene
-        let asset = self.clone().into();
-        let key = file_key(&project_dir, &path);
-        if let Some(h) = writer.lock().asset_id(&asset, Some(&key))? {
-            return h.as_scene().context("asset context returned non-scene id");
-        }
+    pub(super) fn bake(&self, bindings: Box<[Bindings]>) -> anyhow::Result<Scene> {
+        let geometries = self
+            .geometries()
+            .iter()
+            .map(|geometry| {
+                let data = geometry
+                    .data()
+                    .map(|(key, value)| (key.clone(), value.clone().into()))
+                    .collect();
 
-        info!("Baking scene: {}", key);
-
-        let scene = Writer::with_asset_policy(writer, &asset, || {
-            let geometries = self
-                .geometries()
-                .iter()
-                .map(|geometry| {
-                    let data = geometry
-                        .data()
-                        .map(|(key, value)| (key.clone(), value.clone().into()))
-                        .collect();
-
-                    // all tags must be lower case (no localized text!)
-                    let mut tags = vec![];
-                    for tag in geometry.tags() {
-                        let baked = tag.as_str().trim().to_lowercase();
-                        if let Err(idx) = tags.binary_search(&baked) {
-                            tags.insert(idx, baked);
-                        }
-                    }
-
-                    let mut vertices =
-                        Vec::with_capacity(geometry.vertices.len() * size_of::<f32>());
-                    geometry
-                        .vertices
-                        .iter()
-                        .map(|vertex| vertex.0.to_ne_bytes())
-                        .for_each(|vertex| vertices.extend_from_slice(&vertex));
-
-                    GeometryData {
-                        data,
-                        id: geometry.id().map(|id| id.to_owned()),
-                        indices: geometry.indices.to_vec(),
-                        vertices,
-                        rotation: geometry.rotation().into(),
-                        tags,
-                        translation: geometry.translation().into(),
-                    }
-                })
-                .collect::<Box<_>>();
-
-            let mut references = Vec::with_capacity(self.refs().len());
-            // Reuse dependencies within this scene without changing their first-use ID order.
-            let mut material_ids: HashMap<&AssetRef<MaterialAsset>, MaterialId> = HashMap::new();
-            let mut mesh_ids: HashMap<&AssetRef<MeshAsset>, MeshId> = HashMap::new();
-            for reference in self.refs() {
                 // all tags must be lower case (no localized text!)
                 let mut tags = vec![];
-                for tag in reference.tags() {
+                for tag in geometry.tags() {
                     let baked = tag.as_str().trim().to_lowercase();
                     if let Err(idx) = tags.binary_search(&baked) {
                         tags.insert(idx, baked);
                     }
                 }
 
-                let data = reference
-                    .data()
-                    .map(|(key, value)| (key.clone(), value.clone().into()))
-                    .collect();
-                let mut materials = Vec::with_capacity(reference.materials().len());
-                for material in reference.materials() {
-                    let id = if let Some(&id) = material_ids.get(material) {
-                        id
-                    } else {
-                        let (src, mut asset) = match material {
-                            AssetRef::Asset(asset) => (None, asset.clone()),
-                            AssetRef::Path(src) if is_toml(src) => {
-                                let mut asset = Asset::read(src)
-                                    .context("Reading material asset")?
-                                    .into_material()
-                                    .with_context(|| {
-                                        format!("Not a material: {}", src.display())
-                                    })?;
-                                asset.canonicalize(&project_dir, parent(src));
-                                (Some(src), asset)
-                            }
-                            AssetRef::Path(src) => (None, MaterialAsset::new(src)),
-                        };
-                        let id = asset
-                            .bake(rt, writer, &project_dir, src)
-                            .context("Baking scene material")?;
-                        material_ids.insert(material, id);
-                        id
-                    };
-                    materials.push(id);
-                }
+                let mut vertices = Vec::with_capacity(geometry.vertices.len() * size_of::<f32>());
+                geometry
+                    .vertices
+                    .iter()
+                    .map(|vertex| vertex.0.to_ne_bytes())
+                    .for_each(|vertex| vertices.extend_from_slice(&vertex));
 
-                let mesh = if let Some(mesh) = reference.mesh() {
-                    if let Some(&id) = mesh_ids.get(mesh) {
-                        Some(id)
-                    } else {
-                        let (src, asset) = match mesh {
-                            AssetRef::Asset(asset) => (None, asset.clone()),
-                            AssetRef::Path(src) if is_toml(src) => {
-                                let mut asset = Asset::read(src)
-                                    .context("Reading mesh asset")?
-                                    .into_mesh()
-                                    .with_context(|| format!("Not a mesh: {}", src.display()))?;
-                                asset.canonicalize(&project_dir, parent(src));
-                                (Some(src), asset)
-                            }
-                            AssetRef::Path(src) => (None, MeshAsset::new(src)),
-                        };
-                        let id = asset
-                            .bake(writer, &project_dir, src)
-                            .context("Baking scene mesh")?;
-                        mesh_ids.insert(mesh, id);
-                        Some(id)
-                    }
-                } else {
-                    None
-                };
-
-                references.push(ReferenceData {
+                GeometryData {
                     data,
-                    id: reference.id().map(str::to_owned),
-                    materials,
-                    mesh,
-                    rotation: reference.rotation().into(),
+                    id: geometry.id().map(|id| id.to_owned()),
+                    indices: geometry.indices.to_vec(),
+                    vertices,
+                    rotation: geometry.rotation().into(),
                     tags,
-                    translation: reference.translation().into(),
-                });
+                    translation: geometry.translation().into(),
+                }
+            })
+            .collect::<Box<_>>();
+
+        let mut references = Vec::with_capacity(self.refs().len());
+        debug_assert_eq!(bindings.len(), self.refs().len());
+        for (reference, binding) in self.refs().iter().zip(bindings) {
+            // all tags must be lower case (no localized text!)
+            let mut tags = vec![];
+            for tag in reference.tags() {
+                let baked = tag.as_str().trim().to_lowercase();
+                if let Err(idx) = tags.binary_search(&baked) {
+                    tags.insert(idx, baked);
+                }
             }
-            let references = references.into_boxed_slice();
 
-            Scene::new(geometries, references).map_err(Into::into)
-        })?;
-
-        let mut writer = writer.lock();
-        if let Some(h) = writer.asset_id(&asset, Some(&key))? {
-            return h.as_scene().context("asset context returned non-scene id");
+            let data = reference
+                .data()
+                .map(|(key, value)| (key.clone(), value.clone().into()))
+                .collect();
+            references.push(ReferenceData {
+                data,
+                id: reference.id().map(str::to_owned),
+                materials: binding.materials,
+                mesh: binding.mesh,
+                rotation: reference.rotation().into(),
+                tags,
+                translation: reference.translation().into(),
+            });
         }
+        Scene::new(geometries, references.into_boxed_slice()).map_err(Into::into)
+    }
 
-        let policy = writer.policy_for(&asset);
-        let id = writer.push_scene(scene, policy)?;
-        writer.commit_asset(asset, id, Some(key))?;
+    pub(super) fn plan(
+        &self,
+        plan: &mut Plan<'_>,
+        policy: StoragePolicy,
+    ) -> anyhow::Result<Box<[Bindings]>> {
+        let project_dir = plan.root;
+        let mut bindings = Vec::with_capacity(self.refs().len());
+        // Resolve each distinct recipe only once, retaining the authored placement order.
+        let mut material_keys = HashMap::new();
+        let mut mesh_keys = HashMap::new();
+        for reference in self.refs() {
+            let mut materials = Vec::with_capacity(reference.materials().len());
+            for material in reference.materials() {
+                let key = if let Some(&key) = material_keys.get(material) {
+                    key
+                } else {
+                    let (src, asset) = match material {
+                        AssetRef::Asset(asset) => (None, asset.clone()),
+                        AssetRef::Path(src) if is_toml(src) => {
+                            let mut asset = Asset::read(src)
+                                .context("Reading material asset")?
+                                .into_material()
+                                .with_context(|| format!("Not a material: {}", src.display()))?;
+                            asset.canonicalize(project_dir, parent(src));
+                            (Some(src), asset)
+                        }
+                        AssetRef::Path(src) => (None, MaterialAsset::new(src)),
+                    };
+                    let key = plan
+                        .request(asset.into(), src.map(PathBuf::as_path), policy)?
+                        .as_material()
+                        .context("expected material key")?;
+                    material_keys.insert(material, key);
+                    key
+                };
+                materials.push(key);
+            }
 
-        Ok(id)
+            let mesh = if let Some(mesh) = reference.mesh() {
+                if let Some(&key) = mesh_keys.get(mesh) {
+                    Some(key)
+                } else {
+                    let (src, asset) = match mesh {
+                        AssetRef::Asset(asset) => (None, asset.clone()),
+                        AssetRef::Path(src) if is_toml(src) => {
+                            let mut asset = Asset::read(src)
+                                .context("Reading mesh asset")?
+                                .into_mesh()
+                                .with_context(|| format!("Not a mesh: {}", src.display()))?;
+                            asset.canonicalize(project_dir, parent(src));
+                            (Some(src), asset)
+                        }
+                        AssetRef::Path(src) => (None, MeshAsset::new(src)),
+                    };
+                    let key = plan
+                        .request(asset.into(), src.map(PathBuf::as_path), policy)?
+                        .as_mesh()
+                        .context("expected mesh key")?;
+                    mesh_keys.insert(mesh, key);
+                    Some(key)
+                }
+            } else {
+                None
+            };
+
+            bindings.push(Bindings { materials, mesh });
+        }
+        Ok(bindings.into_boxed_slice())
     }
 
     /// Individual geometries within a scene.
@@ -381,8 +380,7 @@ impl Canonicalize for SceneAsset {
         if references.len() >= PARALLEL_MIN_REFS
             && thread::available_parallelism().is_ok_and(|threads| threads.get() > 1)
         {
-            // Rewrite disjoint slices in place. Do not cache lookups or move references:
-            // later, the serial bake uses first-use order to allocate dependency IDs.
+            // Rewrite disjoint slices in place, preserving authored reference order.
             let (first, second) = references.split_at_mut(references.len() / 2);
             thread::scope(|scope| {
                 scope.spawn(move || canonicalize(second));
@@ -451,6 +449,17 @@ pub struct Reference {
     data: Option<BTreeMap<String, Data>>,
     tags: Option<Vec<String>>,
 }
+
+super::identity::recipe_fields!(Reference {
+    id,
+    euler,
+    materials,
+    mesh,
+    rotation,
+    translation,
+    data,
+    tags,
+});
 
 impl Reference {
     /// An arbitrary collection of program-specific strings.

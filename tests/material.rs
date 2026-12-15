@@ -1,7 +1,7 @@
 #[cfg(feature = "bake")]
 use {
     pak::{
-        MaterialParameterFlags, Pak, PakBuf,
+        AssetKey, MaterialParameterFlags, Pak as _, PakBuf,
         bitmap::{BitmapCompression, BitmapFormat},
     },
     std::{fs, io::Error, path::PathBuf, sync::LazyLock},
@@ -32,10 +32,17 @@ fn default_material_color_bitmap_matches_format() -> Result<(), Error> {
     PakBuf::bake(&pak_src, &pak_dst).unwrap();
 
     let mut pak = PakBuf::open(&pak_dst)?;
-    let material = pak.read_material("material").unwrap();
+    let material = pak
+        .read_material(pak.material("material").unwrap())
+        .unwrap();
     assert_eq!(material.data, pak::scene::DataMap::default());
     assert!(material.data("missing").is_none());
-    let color = pak.read_bitmap_id(material.color)?;
+    assert!(pak.bitmap_keys().eq([material.color]));
+    assert!(
+        !pak.entries()
+            .any(|(_, key)| matches!(key, AssetKey::Bitmap(_)))
+    );
+    let color = pak.read_bitmap(material.color)?;
 
     assert_eq!(color.format(), BitmapFormat::Rgba);
     assert_eq!(color.extent(), (1, 1));
@@ -83,13 +90,15 @@ fn material_bitmap_toml_src_resolves_relative_to_bitmap_toml() -> Result<(), Err
     PakBuf::bake(&pak_src, &pak_dst).unwrap();
 
     let mut pak = PakBuf::open(&pak_dst)?;
-    let material = pak.read_material("materials/mat").unwrap();
+    let material = pak
+        .read_material(pak.material("materials/mat").unwrap())
+        .unwrap();
     assert_eq!(pak.bitmap_count(), 1);
-    assert_eq!(pak.bitmap_id("textures/albedo"), Some(material.color));
-    let color_info = pak.bitmap_info_id(material.color).unwrap();
+    assert_eq!(pak.bitmap("textures/albedo"), Some(material.color));
+    let color_info = pak.bitmap_info(material.color).unwrap();
     assert_eq!(color_info.compression(), Some(BitmapCompression::Bc1Srgb));
-    assert!(pak.read_compressed_bitmap_id(material.color)?.is_some());
-    let color = pak.read_bitmap_id(material.color)?;
+    assert!(pak.read_compressed_bitmap(material.color)?.is_some());
+    let color = pak.read_bitmap(material.color)?;
     assert!(!color.pixels().is_empty());
 
     fs::remove_dir_all(generated_dir)?;
@@ -101,20 +110,20 @@ fn material_bitmap_toml_src_resolves_relative_to_bitmap_toml() -> Result<(), Err
 #[test]
 fn high_color_references_keep_shared_bitmap_identity_and_direct_policy() -> Result<(), Error> {
     for quality in ["default", "high"] {
-        for bitmap_key in ["z-shared", "a-shared"] {
+        for bitmap_name in ["z-shared", "a-shared"] {
             let directory = tempfile::tempdir()?;
             let root = directory.path();
             image::RgbImage::from_pixel(4, 4, image::Rgb([73, 129, 201]))
                 .save(root.join("source.png"))
                 .map_err(Error::other)?;
             fs::write(
-                root.join(format!("{bitmap_key}.toml")),
+                root.join(format!("{bitmap_name}.toml")),
                 format!("[bitmap]\nsrc = 'source.png'\nmip-quality = '{quality}'\n"),
             )?;
             for name in ["a", "b"] {
                 fs::write(
                     root.join(format!("material-{name}.toml")),
-                    format!("[material]\ncolor = '{bitmap_key}.toml'\ndata.tag = '{name}'\n"),
+                    format!("[material]\ncolor = '{bitmap_name}.toml'\ndata.tag = '{name}'\n"),
                 )?;
             }
             let manifest = root.join("pak.toml");
@@ -122,7 +131,7 @@ fn high_color_references_keep_shared_bitmap_identity_and_direct_policy() -> Resu
                 &manifest,
                 format!(
                     "[content]\ntexture-compression = true\n\
-                     [[content.group]]\nname = 'shared'\nassets = ['{bitmap_key}.toml']\n\
+                     [[content.group]]\nname = 'shared'\nassets = ['{bitmap_name}.toml']\n\
                      [[content.group]]\nname = 'a'\nassets = ['material-a.toml']\n\
                      [[content.group]]\nname = 'b'\nassets = ['material-b.toml']\n"
                 ),
@@ -131,18 +140,62 @@ fn high_color_references_keep_shared_bitmap_identity_and_direct_policy() -> Resu
             PakBuf::bake_with_dir_without_cargo_watches(&manifest, &output, root).unwrap();
 
             let mut pak = PakBuf::open(output)?;
-            let bitmap = pak.bitmap_id(bitmap_key).unwrap();
+            let bitmap = pak.bitmap(bitmap_name).unwrap();
             assert_eq!(pak.bitmap_count(), 1);
             for name in ["a", "b"] {
                 assert_eq!(
-                    pak.read_material(format!("material-{name}")).unwrap().color,
+                    pak.read_material(pak.material(format!("material-{name}")).unwrap())
+                        .unwrap()
+                        .color,
                     bitmap
                 );
             }
-            let compressed = pak.read_compressed_bitmap_id(bitmap)?.unwrap();
+            let compressed = pak.read_compressed_bitmap(bitmap)?.unwrap();
             assert_eq!(compressed.format(), BitmapCompression::Bc1Srgb);
             assert_eq!(compressed.mip_levels(), 3);
         }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "bake")]
+#[test]
+fn bitmap_storage_defaults_do_not_change_recipe_keys_or_split_references() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    image::RgbImage::from_pixel(4, 4, image::Rgb([128, 128, 255])).save(root.join("z.png"))?;
+    fs::write(
+        root.join("a.toml"),
+        "[material]\ncolor = 'z.png'\nnormal = 'z.png'\n",
+    )?;
+    let manifest = root.join("pak.toml");
+    let output = root.join("materials.pak");
+    let mut previous = None;
+    for direct in [false, true] {
+        fs::write(
+            &manifest,
+            format!(
+                "[[content.group]]\nassets = ['a.toml']\ntexture-compression = {}\n\
+                 [[content.group]]\nassets = ['z.png']\ntexture-compression = {direct}\n",
+                !direct
+            ),
+        )?;
+        PakBuf::bake_with_dir_without_cargo_watches(&manifest, &output, root)?;
+        let pak = PakBuf::open(&output)?;
+        let material = pak.read_material(pak.material("a").unwrap()).unwrap();
+        let normal = material.normal.unwrap();
+        assert_eq!(pak.bitmap("z.png"), Some(material.color));
+        assert_eq!(pak.bitmap_count(), 2);
+        assert_eq!(
+            pak.bitmap_info(material.color).unwrap().compression(),
+            direct.then_some(BitmapCompression::Bc1Srgb)
+        );
+        assert_eq!(
+            pak.bitmap_info(normal).unwrap().compression(),
+            (!direct).then_some(BitmapCompression::Bc5)
+        );
+        let keys = (material.color, normal);
+        assert_eq!(*previous.get_or_insert(keys), keys);
     }
     Ok(())
 }
@@ -199,9 +252,11 @@ fn material_occlusion_uses_parameter_b_and_flag() -> Result<(), Error> {
     PakBuf::bake(&pak_src, &pak_dst).unwrap();
 
     let mut pak = PakBuf::open(&pak_dst)?;
-    let material = pak.read_material("material").unwrap();
+    let material = pak
+        .read_material(pak.material("material").unwrap())
+        .unwrap();
     assert_eq!(material.params_used, MaterialParameterFlags::OCCLUSION);
-    let params = pak.read_bitmap_id(material.params.unwrap())?;
+    let params = pak.read_bitmap(material.params.unwrap())?;
     assert_eq!(params.format(), BitmapFormat::Rgba);
     assert_eq!(params.extent(), (1, 1));
     assert_eq!(params.pixels(), &[0, u8::MAX, 63, 0]);
@@ -230,7 +285,9 @@ fn material_landscape_uses_flag_without_params_bitmap() -> Result<(), Error> {
     PakBuf::bake(&pak_src, &pak_dst).unwrap();
 
     let pak = PakBuf::open(&pak_dst)?;
-    let material = pak.read_material("material").unwrap();
+    let material = pak
+        .read_material(pak.material("material").unwrap())
+        .unwrap();
     assert!(
         material
             .params_used
@@ -308,17 +365,18 @@ fn material_data_bakes_round_trips_and_deduplicates() -> Result<(), Error> {
     PakBuf::bake(&pak_src, &pak_dst).unwrap();
 
     let mut pak = PakBuf::open(&pak_dst)?;
-    let material = pak.read_material("material").unwrap();
-    assert_eq!(pak.material_id("material"), pak.material_id("equal"));
-    assert_ne!(pak.material_id("material"), pak.material_id("distinct"));
+    let key = pak.material("material").unwrap();
+    let material = pak.read_material(key).unwrap();
+    assert_eq!(pak.material("equal"), Some(key));
+    assert_ne!(pak.material("distinct").unwrap(), key);
     assert_eq!(pak.material_count(), 2);
     assert_eq!(pak.bitmap_count(), 1);
-    let scene = pak.read_scene("scene")?;
+    let scene = pak.read_scene(pak.scene("scene").unwrap())?;
+    assert_eq!(scene.refs().next().unwrap().materials(), &[key]);
     assert_eq!(
-        scene.refs().next().unwrap().materials(),
-        &[pak.material_id("material").unwrap()]
+        material,
+        pak.read_material(pak.material("equal").unwrap()).unwrap()
     );
-    assert_eq!(material, pak.read_material("equal").unwrap());
     assert_eq!(
         material.data.iter().map(|(key, _)| key).collect::<Vec<_>>(),
         ["a", "z"]

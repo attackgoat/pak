@@ -1,10 +1,7 @@
 use {
-    super::{Canonicalize, CargoWatches, Writer, file_key},
-    crate::{
-        BitmapId,
-        bitmap::{
-            Bitmap, BitmapColor, BitmapCompression, BitmapFormat, CompressedBitmap, CompressedMip,
-        },
+    super::{Canonicalize, CargoWatches},
+    crate::bitmap::{
+        Bitmap, BitmapColor, BitmapCompression, BitmapFormat, CompressedBitmap, CompressedMip,
     },
     anyhow::{Context, bail, ensure},
     image::{
@@ -13,8 +10,7 @@ use {
         imageops::{FilterType, resize},
         open,
     },
-    log::{info, trace, warn},
-    parking_lot::Mutex,
+    log::{trace, warn},
     rayon::prelude::*,
     serde::{Deserialize, Deserializer, de::Visitor},
     std::{
@@ -23,7 +19,7 @@ use {
         hash::{Hash, Hasher},
         path::{Path, PathBuf},
         sync::{
-            Arc, OnceLock,
+            OnceLock,
             atomic::{AtomicU64, Ordering},
         },
     },
@@ -218,7 +214,10 @@ impl BitmapAsset {
         if quality == MipQuality::High {
             self.mip_quality = quality;
         }
-        if self.mip_quality == MipQuality::High {
+        // Normals also need their role at default quality when the group selects a BC codec.
+        if self.mip_quality == MipQuality::High
+            || (semantic == MipSemantic::Normal && self.compression.is_none())
+        {
             self.semantic = semantic;
         }
         self
@@ -264,99 +263,21 @@ impl BitmapAsset {
         self
     }
 
-    pub(super) fn with_default_compression(mut self, compression: BitmapCompression) -> Self {
-        self.compression.get_or_insert(compression);
+    pub(super) fn with_default_compression_if(mut self, enabled: bool) -> Self {
+        if enabled && self.compression.is_none() {
+            self.compression = Some(match (self.semantic, self.color()) {
+                (MipSemantic::Normal, _) => BitmapCompression::Bc5,
+                (_, BitmapColor::Linear) => BitmapCompression::Bc1Rgb,
+                (_, BitmapColor::Srgb) => BitmapCompression::Bc1Srgb,
+            });
+        }
         self
-    }
-
-    pub(super) fn with_default_color_compression(self) -> Self {
-        let compression = match self.color() {
-            BitmapColor::Linear => BitmapCompression::Bc1Rgb,
-            BitmapColor::Srgb => BitmapCompression::Bc1Srgb,
-        };
-        self.with_default_compression(compression)
-    }
-
-    pub(super) fn with_default_compression_if(
-        self,
-        enabled: bool,
-        compression: BitmapCompression,
-    ) -> Self {
-        if enabled {
-            self.with_default_compression(compression)
-        } else {
-            self
-        }
-    }
-
-    pub(super) fn with_default_color_compression_if(self, enabled: bool) -> Self {
-        if enabled {
-            self.with_default_color_compression()
-        } else {
-            self
-        }
     }
 
     #[allow(dead_code)]
     pub fn with_swizzle(mut self, swizzle: BitmapSwizzle) -> Self {
         self.swizzle = Some(swizzle);
         self
-    }
-
-    /// Reads and processes image source files into an existing `.pak` file buffer.
-    pub fn bake(
-        &mut self,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-    ) -> anyhow::Result<BitmapId> {
-        self.bake_from_path(writer, project_dir, None as Option<&'static str>)
-    }
-
-    /// Reads and processes image source files into an existing `.pak` file buffer.
-    pub fn bake_from_path(
-        &mut self,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-        path: Option<impl AsRef<Path>>,
-    ) -> anyhow::Result<BitmapId> {
-        let Some(src) = self.src() else {
-            return Err(anyhow::Error::msg("unspecified bitmap source"));
-        };
-
-        // Early-out if we have already baked this bitmap
-        let asset = self.clone().into();
-        let key = path.as_ref().map(|path| file_key(&project_dir, path));
-        if let Some(id) = writer.lock().asset_id(&asset, key.as_deref())? {
-            return id
-                .as_bitmap()
-                .context("asset context returned non-bitmap id");
-        }
-
-        if let Some(key) = &key {
-            // This bitmap will be accessible using this key
-            info!("Baking bitmap: {}", key);
-        } else {
-            // This bitmap will only be accessible using the id
-            info!("Baking bitmap: {} (inline)", file_key(&project_dir, src));
-        }
-
-        let cargo_watches = writer.lock().cargo_watches;
-        let bitmap = self
-            .as_bitmap_buf_with_watches(cargo_watches)
-            .context("Unable to create bitmap buf")?;
-
-        let mut writer = writer.lock();
-        if let Some(id) = writer.asset_id(&asset, key.as_deref())? {
-            return id
-                .as_bitmap()
-                .context("asset context returned non-bitmap id");
-        }
-
-        let policy = writer.policy_for(&asset);
-        let id = writer.push_bitmap(bitmap, policy)?;
-        writer.commit_asset(asset, id, key)?;
-
-        Ok(id)
     }
 
     #[allow(dead_code)]
@@ -1030,6 +951,29 @@ impl Canonicalize for BitmapAsset {
 
 // Resolve automatic semantics only for identity, so explicit material roles still
 // survive later color changes while matching equivalent directly declared bitmaps.
+impl super::identity::RecipeField for BitmapAsset {
+    fn encode(&self, out: &mut super::identity::Encoder<'_>) -> anyhow::Result<()> {
+        let Self {
+            color,
+            compression,
+            mip_levels,
+            mip_quality,
+            semantic,
+            resize,
+            src,
+            swizzle,
+        } = self;
+        out.field(color)?;
+        out.field(compression)?;
+        out.field(mip_levels)?;
+        out.field(mip_quality)?;
+        out.field(&semantic.resolve(self.color()))?;
+        out.field(resize)?;
+        out.field(src)?;
+        out.field(swizzle)
+    }
+}
+
 impl Hash for BitmapAsset {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.color.hash(state);
@@ -1752,7 +1696,7 @@ mod test {
             "{ src = '', color = 'linear', compression = 'bc5' }",
         ))
         .unwrap()
-        .with_default_color_compression();
+        .with_default_compression_if(true);
 
         assert_eq!(asset.compression(), Some(BitmapCompression::Bc5));
     }

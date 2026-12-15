@@ -3,7 +3,7 @@
 use {
     gltf::binary::{Glb, Header},
     pak::{
-        Pak as _, PakBuf,
+        AssetKey, Pak as _, PakBuf,
         anim::{AnimationFormat, Interpolation, Outputs, Transform},
     },
     serde_json::{Value, json},
@@ -110,14 +110,15 @@ fn animation_import_skips_images_and_preserves_channels_and_archive_bytes() {
         let output = root.join("images.pak");
         PakBuf::bake_with_dir_without_cargo_watches(&manifest, &output, root).unwrap();
         let bytes = fs::read(original).unwrap();
-        assert_eq!(&bytes[..20], b"ATTACKGOAT-PAK-V1.11");
+        assert_eq!(&bytes[..20], b"ATTACKGOAT-PAK-V1.13");
         assert_eq!(bytes, fs::read(&output).unwrap());
 
         let mut pak = PakBuf::open(output).unwrap();
-        for (key, interpolation) in [
+        for (name, interpolation) in [
             ("first", Interpolation::Step),
             ("walk", Interpolation::Linear),
         ] {
+            let key = pak.animation(name).unwrap();
             assert!(pak.read_compressed_animation(key).unwrap().is_none());
             let animation = pak.read_animation(key).unwrap();
             assert_eq!(animation.channels().len(), 1);
@@ -202,17 +203,24 @@ fn mixed_animation_storage_preserves_aliases_and_independent_reads() -> anyhow::
     )?;
     let path = root.join("mixed.pak");
     PakBuf::bake_with_dir_without_cargo_watches(&manifest, &path, root)?;
-    assert_eq!(&fs::read(&path)?[..20], b"ATTACKGOAT-PAK-V1.12");
+    assert_eq!(&fs::read(&path)?[..20], b"ATTACKGOAT-PAK-V1.13");
     let mut pak = PakBuf::open(&path)?;
     assert!(pak.validate_hash()?);
     assert_eq!(pak.animation_count(), 2);
-    let id = pak.animation_id("sampled").unwrap();
-    assert_eq!(pak.animation_id("alias"), Some(id));
-    assert!(pak.read_compressed_animation("missing").is_err());
-    assert!(pak.read_compressed_animation("original")?.is_none());
-    let source = pak.read_animation("original")?;
+    let key = pak.animation("sampled").unwrap();
+    let alias = pak.animation("alias").unwrap();
+    assert_eq!(alias, key);
+    assert!(
+        pak.entries()
+            .any(|entry| entry == ("alias", AssetKey::Animation(key)))
+    );
+    assert_eq!(pak.animation_keys().filter(|&k| k == key).count(), 1);
+    assert!(pak.animation("missing").is_none());
+    let original = pak.animation("original").unwrap();
+    assert!(pak.read_compressed_animation(original)?.is_none());
+    let source = pak.read_animation(original)?;
     assert_eq!(source.channels()[0].inputs(), [125, 625]);
-    let clip = pak.read_compressed_animation_id(id)?.unwrap();
+    let clip = pak.read_compressed_animation(key)?.unwrap();
     assert_eq!(clip.format(), AnimationFormat::Acl);
     assert_eq!(clip.as_bytes().as_ptr().align_offset(16), 0);
     assert_eq!(clip.targets(), ["Child", "Root"]);
@@ -223,10 +231,10 @@ fn mixed_animation_storage_preserves_aliases_and_independent_reads() -> anyhow::
     assert_eq!(clip.endpoint(), &*source.uniform(8)?.endpoint);
     assert_eq!(
         clip.as_bytes(),
-        pak.read_compressed_animation("alias")?.unwrap().as_bytes()
+        pak.read_compressed_animation(alias)?.unwrap().as_bytes()
     );
-    let decoded = pak.read_animation_id(id)?;
-    assert_eq!(decoded, pak.read_animation("alias")?);
+    let decoded = pak.read_animation(key)?;
+    assert_eq!(decoded, pak.read_animation(alias)?);
     assert_ne!(source, decoded);
     drop(pak);
 
@@ -270,9 +278,9 @@ fn mixed_animation_storage_preserves_aliases_and_independent_reads() -> anyhow::
     }
     assert_eq!(damaged, 1);
     let mut pak = PakBuf::open(&path)?;
-    assert_eq!(pak.read_animation("original")?, source);
-    assert!(pak.read_compressed_animation("alias").is_err());
-    assert!(pak.read_animation_id(id).is_err());
+    assert_eq!(pak.read_animation(original)?, source);
+    assert!(pak.read_compressed_animation(alias).is_err());
+    assert!(pak.read_animation(key).is_err());
     Ok(())
 }
 

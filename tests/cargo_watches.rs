@@ -120,7 +120,7 @@ fn concurrent_bakes_isolate_cargo_watches() {
         ])
         .env(CHILD_ENV, "1")
         .env("CARGO", "1")
-        .env("TOKIO_WORKER_THREADS", "1")
+        .env("RAYON_NUM_THREADS", "1")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);

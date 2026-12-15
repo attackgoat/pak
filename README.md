@@ -35,6 +35,18 @@ The explicit directory is used for asset globs, project-rooted asset paths, and 
 existing `PakBuf::bake(src, dst)` API remains available and uses the content file's parent
 directory as before.
 
+## Asset keys
+
+Names are aliases. A typed key identifies a recipe, including its kind, options
+and project-relative source paths. For example:
+
+```rust
+use pak::{MeshKey, Pak as _};
+
+let key: MeshKey = pak.mesh("environment/tree").unwrap();
+let mesh = pak.read_mesh(key)?;
+```
+
 ## Main `.pak` Configuration File
 
 _`game_art.toml`:_
@@ -185,7 +197,7 @@ Item | Description
 
 `max-index` is a hard cap on the maximum index value, not just a triangle-count target. If a mesh initially needs indices above the cap, baking simplifies the mesh and compacts the vertex buffer so `IndexBuffer` can store the result as `u8` or `u16` where possible. Lower generated LODs are derived from the capped mesh.
 
-Meshes expose `blob()` / `set_blob(BlobId)` separately from `data(key)` and the public
+Meshes expose `blob()` / `set_blob(BlobKey)` separately from `data(key)` and the public
 `data: DataMap`. Use `mesh.data.insert(key, pak::scene::DataData::Float(value))` to
 add or replace metadata while preserving other authored entries. `MeshAsset` accepts
 `blob = 'payload.bin'` alongside `[mesh.data]`; its public `data` map matches materials.
@@ -288,8 +300,7 @@ Consumers must select a complete group snapshot together; an omitted material pa
 means zero triangles at that level. `Mesh::bounds()` encloses canonical and alternative geometry.
 
 See [grouped surface LODs](docs/grouped-surface-lods.md) for the API, error metrics, limitations,
-and consumer migration. Archives older than **V1.11** must be rebaked; include
-`pak::buf::MESH_LOD_PRODUCER` in consumer cache keys.
+and consumer migration. Include `pak::buf::MESH_LOD_PRODUCER` in consumer cache keys.
 
 ## Raw Blobs
 

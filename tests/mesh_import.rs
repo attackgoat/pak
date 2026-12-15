@@ -7,7 +7,7 @@ use {
 };
 
 #[test]
-fn shared_geometry_preserves_mesh_selections_transforms_ids_and_archive_bytes() {
+fn shared_geometry_preserves_mesh_selections_transforms_keys_and_archive_bytes() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let positions = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -63,11 +63,15 @@ fn shared_geometry_preserves_mesh_selections_transforms_ids_and_archive_bytes() 
     fs::write(&source, serde_json::to_vec(&document).unwrap()).unwrap();
     let output = root.join("images.pak");
     PakBuf::bake_with_dir_without_cargo_watches(&manifest, &output, root).unwrap();
-    assert_eq!(fs::read(original).unwrap(), fs::read(&output).unwrap());
+    assert_eq!(fs::read(&original).unwrap(), fs::read(&output).unwrap());
 
+    let original = PakBuf::open(original).unwrap();
     let mut pak = PakBuf::open(output).unwrap();
+    assert_eq!(pak.mesh_keys().count(), 3);
     for (name, offset) in [("first", 2.0), ("second", 4.0), ("alternate", 8.0)] {
-        let mesh = pak.read_mesh(name).unwrap();
+        let key = original.mesh(name).unwrap();
+        assert_eq!(pak.mesh(name), Some(key));
+        let mesh = pak.read_mesh(key).unwrap();
         let base = mesh.primitives()[0].base();
         assert_eq!(base.indices().as_u32(), [0, 1, 2]);
         let actual = base

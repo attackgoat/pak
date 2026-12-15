@@ -1,25 +1,19 @@
 use {
     super::{
-        Asset, Canonicalize, Writer,
+        Canonicalize, CargoWatches,
         bitmap::{BitmapAsset, BitmapSwizzle},
-        file_key,
     },
     crate::{
-        BitmapFontId, BlobId,
         bitmap::{Bitmap, BitmapColor, BitmapFormat},
         bitmap_font::BitmapFont,
     },
     anyhow::{Context, bail},
     bmfont::{BMFont, OrdinateOrientation},
-    log::info,
-    parking_lot::Mutex,
     serde::Deserialize,
     std::{
-        fs::File,
         fs::read_to_string,
-        io::{Cursor, Read},
+        io::Cursor,
         path::{Path, PathBuf},
-        sync::Arc,
     },
 };
 
@@ -30,6 +24,8 @@ pub struct BlobAsset {
     src: Option<PathBuf>,
 }
 
+super::identity::recipe_fields!(BlobAsset { src });
+
 impl BlobAsset {
     pub fn new(src: impl AsRef<Path>) -> Self {
         let src = src.as_ref().to_path_buf();
@@ -37,87 +33,18 @@ impl BlobAsset {
         Self { src: Some(src) }
     }
 
-    /// Reads and processes arbitrary binary source files into an existing `.pak` file buffer.
-    pub fn bake(
-        &self,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-    ) -> anyhow::Result<BlobId> {
-        let key_path = self
-            .src()
-            .ok_or_else(|| anyhow::Error::msg("unspecified blob source"))?
-            .to_path_buf();
-
-        self.bake_from_path(writer, project_dir, key_path)
-    }
-
-    pub(super) fn bake_from_path(
-        &self,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-        path: impl AsRef<Path>,
-    ) -> anyhow::Result<BlobId> {
-        let Some(src) = self.src() else {
-            return Err(anyhow::Error::msg("unspecified blob source"));
-        };
-
-        let asset = Asset::Blob(self.clone());
-        let key = file_key(&project_dir, path);
-
-        // Early-out if we have already baked this blob
-        if let Some(id) = writer.lock().asset_id(&asset, Some(&key))? {
-            return id.as_blob().context("asset context returned non-blob id");
-        }
-
-        info!("Baking blob: {}", key);
-
-        let cargo_watches = writer.lock().cargo_watches;
+    pub(super) fn bake(&self, cargo_watches: CargoWatches) -> anyhow::Result<Vec<u8>> {
+        let src = self.src().context("unspecified blob source")?;
         cargo_watches.re_run_if_changed(src);
-
-        let mut file = File::open(src).context("Unable to open blob file")?;
-        let mut value = vec![];
-        file.read_to_end(&mut value)
-            .context("Unable to read blob file")?;
-
-        let mut writer = writer.lock();
-        if let Some(id) = writer.asset_id(&asset, Some(&key))? {
-            return id.as_blob().context("asset context returned non-blob id");
-        }
-
-        let policy = writer.policy_for(&asset);
-        let id = writer.push_blob(value, policy)?;
-        writer.commit_asset(asset, id, Some(key))?;
-
-        Ok(id)
+        std::fs::read(src).with_context(|| format!("reading blob {}", src.display()))
     }
 
-    /// Reads and processes bitmapped font source files into an existing `.pak` file buffer.
     pub(super) fn bake_bitmap_font(
         &self,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-        path: impl AsRef<Path>,
-    ) -> anyhow::Result<BitmapFontId> {
-        let Some(src) = self.src() else {
-            return Err(anyhow::Error::msg("unspecified blob source"));
-        };
-
-        let asset = Asset::BitmapFont(self.clone());
-        let key = file_key(&project_dir, &path);
-
-        // Early-out if we have already baked this blob
-        if let Some(id) = writer.lock().asset_id(&asset, Some(&key))? {
-            return id
-                .as_bitmap_font()
-                .context("asset context returned non-bitmap-font id");
-        }
-
-        info!("Baking bitmap font: {}", key);
-
-        let cargo_watches = writer.lock().cargo_watches;
+        cargo_watches: CargoWatches,
+    ) -> anyhow::Result<BitmapFont> {
+        let src = self.src().context("unspecified bitmap font source")?;
         cargo_watches.re_run_if_changed(src);
-
-        // Get the fs objects for this asset
         let Some(def_parent) = src.parent() else {
             bail!("bitmap font source has no parent directory")
         };
@@ -180,18 +107,7 @@ impl BlobAsset {
             })
             .collect();
 
-        let mut writer = writer.lock();
-        if let Some(id) = writer.asset_id(&asset, Some(&key))? {
-            return id
-                .as_bitmap_font()
-                .context("asset context returned non-bitmap-font id");
-        }
-
-        let policy = writer.policy_for(&asset);
-        let id = writer.push_bitmap_font(BitmapFont::new(def_file, page_bufs), policy)?;
-        writer.commit_asset(asset, id, Some(key))?;
-
-        Ok(id)
+        Ok(BitmapFont::new(def_file, page_bufs))
     }
 
     /// Sets the blob file source.

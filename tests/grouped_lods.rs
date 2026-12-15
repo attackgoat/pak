@@ -113,8 +113,8 @@ fn grouped_bakes_cover_direct_keyed_inline_inheritance_and_archive_only_reports(
     let output = root.join("groups.pak");
     PakBuf::bake_with_dir_without_cargo_watches(root.join("pak.toml"), &output, root).unwrap();
     let mut pak = PakBuf::open(&output).unwrap();
-    let inline_id = pak
-        .read_scene("scene")
+    let inline_key = pak
+        .read_scene(pak.scene("scene").unwrap())
         .unwrap()
         .refs()
         .next()
@@ -122,9 +122,9 @@ fn grouped_bakes_cover_direct_keyed_inline_inheritance_and_archive_only_reports(
         .mesh()
         .unwrap();
     for mesh in [
-        pak.read_mesh("grid.gltf").unwrap(),
-        pak.read_mesh("on").unwrap(),
-        pak.read_mesh_id(inline_id).unwrap(),
+        pak.read_mesh(pak.mesh("grid.gltf").unwrap()).unwrap(),
+        pak.read_mesh(pak.mesh("on").unwrap()).unwrap(),
+        pak.read_mesh(inline_key).unwrap(),
     ] {
         assert_eq!(mesh.lod_groups().len(), 1);
         let group = &mesh.lod_groups()[0];
@@ -139,10 +139,10 @@ fn grouped_bakes_cover_direct_keyed_inline_inheritance_and_archive_only_reports(
         assert!(mesh.primitives().iter().all(|p| p.lod_sets().len() == 1));
         group.validate_source(mesh.primitives()).unwrap();
     }
-    let off = pak.read_mesh("off").unwrap();
+    let off = pak.read_mesh(pak.mesh("off").unwrap()).unwrap();
     assert!(off.lod_groups().is_empty());
     assert!(off.primitives().iter().all(|p| p.lod_sets().len() == 2));
-    let voxel = pak.read_mesh("voxel").unwrap();
+    let voxel = pak.read_mesh(pak.mesh("voxel").unwrap()).unwrap();
     assert_eq!(voxel.lod_groups().len(), 2);
     assert!(
         voxel
@@ -150,7 +150,7 @@ fn grouped_bakes_cover_direct_keyed_inline_inheritance_and_archive_only_reports(
             .iter()
             .all(|g| g.members().len() == 1 && g.snapshots().len() == 1)
     );
-    let capped = pak.read_mesh("capped").unwrap();
+    let capped = pak.read_mesh(pak.mesh("capped").unwrap()).unwrap();
     let group = &capped.lod_groups()[0];
     assert!(
         group
@@ -283,7 +283,7 @@ fn rejected_preparation_reports_archive_measurements_without_changing_source_err
     let output = root.join("rejected.pak");
     PakBuf::bake_with_dir_without_cargo_watches(root.join("pak.toml"), &output, root).unwrap();
     let mut pak = PakBuf::open(&output).unwrap();
-    let mesh = pak.read_mesh("cube").unwrap();
+    let mesh = pak.read_mesh(pak.mesh("cube").unwrap()).unwrap();
     let group = &mesh.lod_groups()[0];
     assert_eq!(group.snapshots().len(), 1);
     assert_eq!(group.snapshots()[0].error(), 0.0);

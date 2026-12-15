@@ -1,4 +1,4 @@
-use pak::{Pak, PakBuf};
+use pak::{Pak as _, PakBuf};
 
 // A .pak file "Mesh" has the following basic structure:
 //   Mesh -> Primitive[] -> base Geometry
@@ -17,16 +17,11 @@ use pak::{Pak, PakBuf};
 
 fn main() {
     // Opening the .pak reads a small header only
-    let mut pak =
-        PakBuf::open("meshes.pak").expect("Unable to open pak file - run bake_pak example first");
+    let mut pak = PakBuf::open("target/examples/scene.pak")
+        .expect("Unable to open pak file - run bake_pak example first");
 
-    // Reads the "default.toml" mesh
-    let default_mesh = pak.read_mesh("mesh/lantern/default").unwrap();
-
-    // Also read an asset configured with explicit layout requests
-    let meshlets_mesh = pak.read_mesh("mesh/lantern/meshlets").unwrap();
-
-    println!("Canonical mesh:\n{:#?}\n", default_mesh);
-
-    println!("Layout-keyed alternatives:\n{:#?}\n", meshlets_mesh);
+    // Resolve the name once, then use the typed key for subsequent reads.
+    let key = pak.mesh("mesh_01").expect("missing mesh_01");
+    let mesh = pak.read_mesh(key).unwrap();
+    println!("Mesh {key}:\n{mesh:#?}");
 }

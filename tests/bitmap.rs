@@ -2,7 +2,7 @@
 use {
     image::{Rgba, RgbaImage},
     pak::{
-        Pak, PakBuf,
+        Pak as _, PakBuf,
         bitmap::{BitmapCompression, BitmapFormat},
     },
     std::{fs, io::Error},
@@ -34,15 +34,14 @@ fn compressed_bitmap_bakes_and_round_trips_with_raw_fallback() -> Result<(), Err
     .unwrap();
 
     let mut pak = PakBuf::open(generated_dir.join("texture.pak"))?;
-    let info = pak
-        .bitmap_info("texture")
-        .expect("bitmap info should exist");
+    let key = pak.bitmap("texture").unwrap();
+    let info = pak.bitmap_info(key).expect("bitmap info should exist");
     assert_eq!(info.extent(), (5, 3));
     assert_eq!(info.format(), BitmapFormat::Rgb);
     assert_eq!(info.compression(), Some(BitmapCompression::Bc1Srgb));
 
     let compressed = pak
-        .read_compressed_bitmap("texture")?
+        .read_compressed_bitmap(key)?
         .expect("BC variant should be present");
     assert_eq!(compressed.format(), BitmapCompression::Bc1Srgb);
     assert_eq!(compressed.extent(), (5, 3));
@@ -56,7 +55,7 @@ fn compressed_bitmap_bakes_and_round_trips_with_raw_fallback() -> Result<(), Err
         [(5, 3), (2, 1), (1, 1)]
     );
 
-    let bitmap = pak.read_bitmap("texture")?;
+    let bitmap = pak.read_bitmap(key)?;
     assert_eq!(bitmap.extent(), (5, 3));
     assert_eq!(bitmap.format(), BitmapFormat::Rgb);
     assert_eq!(bitmap.pixels().len(), 5 * 3 * 3);
@@ -84,7 +83,8 @@ fn group_can_disable_texture_compression_default() -> Result<(), Error> {
     PakBuf::bake(generated_dir.join("pak.toml"), generated_dir.join("ui.pak")).unwrap();
 
     let pak = PakBuf::open(generated_dir.join("ui.pak"))?;
-    assert_eq!(pak.bitmap_info("ui.png").unwrap().compression(), None);
+    let key = pak.bitmap("ui.png").unwrap();
+    assert_eq!(pak.bitmap_info(key).unwrap().compression(), None);
 
     fs::remove_dir_all(generated_dir)?;
     Ok(())

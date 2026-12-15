@@ -172,7 +172,9 @@ fn source_lods_resolve_pack_defaults_local_overrides_and_inline_meshes() {
     let root = dir.path();
     fixture(root, false);
     let mut disabled = bake(root, false, false);
-    let baseline = disabled.read_mesh("inherit").unwrap();
+    let baseline = disabled
+        .read_mesh(disabled.mesh("inherit").unwrap())
+        .unwrap();
     assert!(
         baseline
             .primitives()
@@ -180,11 +182,14 @@ fn source_lods_resolve_pack_defaults_local_overrides_and_inline_meshes() {
             .all(|primitive| primitive.lod_sets().is_empty())
     );
     for key in ["local", "local-no-inherit", "exact"] {
-        assert_source_chain(&disabled.read_mesh(key).unwrap(), key != "exact");
+        assert_source_chain(
+            &disabled.read_mesh(disabled.mesh(key).unwrap()).unwrap(),
+            key != "exact",
+        );
     }
     let mut enabled = bake(root, true, false);
     for key in ["inherit", "local"] {
-        let mesh = enabled.read_mesh(key).unwrap();
+        let mesh = enabled.read_mesh(enabled.mesh(key).unwrap()).unwrap();
         assert_source_chain(&mesh, true);
         for (base, primitive) in baseline.primitives().iter().zip(mesh.primitives()) {
             assert_eq!(base.base(), primitive.base());
@@ -194,14 +199,14 @@ fn source_lods_resolve_pack_defaults_local_overrides_and_inline_meshes() {
     for key in ["off", "no-inherit"] {
         assert!(
             enabled
-                .read_mesh(key)
+                .read_mesh(enabled.mesh(key).unwrap())
                 .unwrap()
                 .primitives()
                 .iter()
                 .all(|primitive| primitive.lod_sets().is_empty())
         );
     }
-    let exact = enabled.read_mesh("exact").unwrap();
+    let exact = enabled.read_mesh(enabled.mesh("exact").unwrap()).unwrap();
     assert_source_chain(&exact, false);
     assert!(
         exact
@@ -209,14 +214,16 @@ fn source_lods_resolve_pack_defaults_local_overrides_and_inline_meshes() {
             .iter()
             .all(|primitive| primitive.lod_sets()[0].metric() == LodMetric::SourceOnly)
     );
-    let direct = enabled.read_mesh("grid.gltf").unwrap();
+    let direct = enabled
+        .read_mesh(enabled.mesh("grid.gltf").unwrap())
+        .unwrap();
     assert_source_chain(&direct, true);
-    let scene = enabled.read_scene("scene").unwrap();
+    let scene = enabled.read_scene(enabled.scene("scene").unwrap()).unwrap();
     let inline = enabled
-        .read_mesh_id(scene.refs().next().unwrap().mesh().unwrap())
+        .read_mesh(scene.refs().next().unwrap().mesh().unwrap())
         .unwrap();
     assert_source_chain(&inline, true);
-    let local = enabled.read_mesh("local").unwrap();
+    let local = enabled.read_mesh(enabled.mesh("local").unwrap()).unwrap();
     assert!(
         local.primitives()[0].lod_sets()[0]
             .provenance()
@@ -263,7 +270,8 @@ fn primitive_source_chains_coexist_with_groups_and_protect_material_seams() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fixture(root, false);
-    let mesh = bake(root, true, true).read_mesh("inherit").unwrap();
+    let mut pak = bake(root, true, true);
+    let mesh = pak.read_mesh(pak.mesh("inherit").unwrap()).unwrap();
     assert_eq!(mesh.lod_groups().len(), 1);
     mesh.lod_groups()[0]
         .validate_source(mesh.primitives())
@@ -308,7 +316,7 @@ fn automatic_source_requests_respect_group_layout_ownership() {
         PakBuf::bake_with_dir_without_cargo_watches(root.join("pak.toml"), &output, root).unwrap();
         let mut pak = PakBuf::open(output).unwrap();
         for key in ["inherit", "local"] {
-            let mesh = pak.read_mesh(key).unwrap();
+            let mesh = pak.read_mesh(pak.mesh(key).unwrap()).unwrap();
             assert_eq!(mesh.lod_groups().len(), group_count);
             for group in mesh.lod_groups() {
                 group.validate_source(mesh.primitives()).unwrap();
@@ -343,7 +351,7 @@ fn automatic_source_requests_skip_deformation_even_when_imported_attributes_are_
     }
     let mut pak = bake(root, true, false);
     for key in ["grid.gltf", "inherit", "local", "exact"] {
-        let mesh = pak.read_mesh(key).unwrap();
+        let mesh = pak.read_mesh(pak.mesh(key).unwrap()).unwrap();
         assert!(
             mesh.primitives()
                 .iter()

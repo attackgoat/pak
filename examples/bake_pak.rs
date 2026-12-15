@@ -1,32 +1,19 @@
-use pak::PakBuf;
+use pak::{AssetKey, PakBuf};
 
 fn main() -> anyhow::Result<()> {
     // Set RUST_LOG=trace in your environment variables to see log output
     pretty_env_logger::init();
 
-    PakBuf::bake("examples/res/fonts.toml", "fonts.pak")?;
-    /*
-    Expected console output:
+    let output = "target/examples/scene.pak";
+    PakBuf::bake("tests/data/scene/pak.toml", output)?;
+    let pak = PakBuf::open(output)?;
 
-    cargo:rerun-if-changed=examples/res/fonts.toml
-    cargo:rerun-if-changed=examples/res/font/cedarville_cursive/cedarville_cursive_regular.ttf
-    cargo:rerun-if-changed=examples/res/font/rye/rye_regular.ttf
-    INFO  screen_13::pak::buf::blob > Baking blob: font/cedarville_cursive/cedarville_cursive_regular.ttf
-    cargo:rerun-if-changed=examples/res/font/small/small_10px.toml
-    INFO  screen_13::pak::buf::blob > Baking blob: font/rye/rye_regular.ttf
-    INFO  screen_13::pak::buf::blob > Baking bitmap font: font/small/small_10px
-    TRACE screen_13::pak::buf::writer > Writing animations
-    TRACE screen_13::pak::buf::writer > Writing bitmaps
-    TRACE screen_13::pak::buf::writer > Writing blobs
-    TRACE screen_13::pak::buf::writer > Index 0 = 63676 bytes
-    TRACE screen_13::pak::buf::writer > Index 1 = 179196 bytes
-    TRACE screen_13::pak::buf::writer > Writing bitmap fonts
-    TRACE screen_13::pak::buf::writer > Index 0 = 23013 bytes
-    TRACE screen_13::pak::buf::writer > Writing meshes
-    TRACE screen_13::pak::buf::writer > Writing scenes
-    */
-
-    PakBuf::bake("examples/res/meshes.toml", "meshes.pak")?;
+    // Named entries include aliases. Use mesh_keys() to visit each mesh once, including inline meshes.
+    for (name, asset) in pak.entries() {
+        if let AssetKey::Mesh(key) = asset {
+            println!("{name}: {key}");
+        }
+    }
 
     Ok(())
 }

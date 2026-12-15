@@ -1,5 +1,5 @@
 use {
-    crate::{MaterialId, MeshId, OpacityMicromapId},
+    crate::{MaterialKey, MeshKey, OpacityMicromapPayloadKey},
     serde::{Deserialize, Deserializer, Serialize, de::Error as _},
     std::collections::BTreeMap,
 };
@@ -14,9 +14,9 @@ pub struct OpacityMicromapRecipe(pub [u8; 32]);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct OpacityMicromapKey {
-    pub mesh: MeshId,
+    pub mesh: MeshKey,
     pub primitive: u32,
-    pub material: MaterialId,
+    pub material: MaterialKey,
     pub source_mip: u32,
     pub recipe: OpacityMicromapRecipe,
 }
@@ -24,7 +24,7 @@ pub struct OpacityMicromapKey {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OpacityMicromapInfo {
     pub key: OpacityMicromapKey,
-    pub payload: OpacityMicromapId,
+    pub payload: OpacityMicromapPayloadKey,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

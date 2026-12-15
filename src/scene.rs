@@ -1,5 +1,5 @@
 use {
-    super::{MaterialId, MeshId, Quat, Vec3, index::IndexBuffer},
+    super::{MaterialKey, MeshKey, Quat, Vec3, index::IndexBuffer},
     serde::{Deserialize, Serialize},
     std::collections::{BTreeMap, HashMap},
 };
@@ -447,8 +447,8 @@ impl<'a> Iterator for GeometryIter<'a> {
 struct Reference {
     data: Box<[(StringIndex, Data)]>,
     id: Option<StringIndex>,
-    materials: Box<[MaterialId]>,
-    mesh: Option<MeshId>,
+    materials: Box<[MaterialKey]>,
+    mesh: Option<MeshKey>,
     rotation: Quat,
     tags: Box<[StringIndex]>,
     translation: Vec3,
@@ -458,8 +458,8 @@ struct Reference {
 pub struct ReferenceData {
     pub data: Vec<(String, DataData)>,
     pub id: Option<String>,
-    pub materials: Vec<MaterialId>,
-    pub mesh: Option<MeshId>,
+    pub materials: Vec<MaterialKey>,
+    pub mesh: Option<MeshKey>,
     pub rotation: Quat,
     pub tags: Vec<String>,
     pub translation: Vec3,
@@ -474,7 +474,7 @@ pub struct Scene {
 }
 
 impl Scene {
-    #[cfg(feature = "bake")]
+    #[cfg(any(feature = "bake", test))]
     pub(crate) fn new(
         geometries: impl IntoIterator<Item = GeometryData>,
         references: impl IntoIterator<Item = ReferenceData>,
@@ -612,13 +612,13 @@ impl ReferenceRef<'_> {
             .map(|idx| self.scene.str(idx))
     }
 
-    /// Returns `material`, if set.
-    pub fn materials(&self) -> &[MaterialId] {
+    /// Returns the material keys in slot order.
+    pub fn materials(&self) -> &[MaterialKey] {
         &self.reference().materials
     }
 
-    /// Returns `mesh`, if set.
-    pub fn mesh(&self) -> Option<MeshId> {
+    /// Returns the mesh key, if set.
+    pub fn mesh(&self) -> Option<MeshKey> {
         self.reference().mesh
     }
 
@@ -693,7 +693,7 @@ impl StringTable {
         })
     }
 
-    #[cfg(feature = "bake")]
+    #[cfg(any(feature = "bake", test))]
     fn str(&self, idx: StringIndex) -> &str {
         self.strs
             .get(idx as usize)

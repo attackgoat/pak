@@ -1,24 +1,16 @@
 use {
-    super::{
-        Asset, Canonicalize, Writer, content::AnimationCompression, file_key,
-        mesh_source::MeshSource,
-    },
-    crate::{
-        AnimationId,
-        anim::{Animation, Channel, CompressedAnimation, Outputs},
-    },
+    super::{Asset, Canonicalize, content::AnimationCompression, mesh_source::MeshSource},
+    crate::anim::{Animation, Channel, CompressedAnimation, Outputs},
     anyhow::{Context as _, ensure},
     gltf::animation::{
         Interpolation as GltfInterpolation,
         util::{ReadOutputs, Rotations},
     },
-    log::{Level::Debug, debug, info, log_enabled, warn},
-    parking_lot::Mutex,
+    log::{Level::Debug, debug, log_enabled, warn},
     serde::Deserialize,
     std::{
         collections::{HashSet, VecDeque},
         path::{Path, PathBuf},
-        sync::Arc,
         time::Duration,
     },
 };
@@ -33,34 +25,15 @@ pub struct AnimationAsset {
     exclude: Option<Vec<String>>,
 }
 
+super::identity::recipe_fields!(AnimationAsset { name, src, exclude });
+
 impl AnimationAsset {
-    /// Reads and processes animation source files into an existing `.pak` file buffer.
-    #[allow(unused)]
     pub(super) fn bake(
         &self,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-        path: impl AsRef<Path>,
-    ) -> anyhow::Result<AnimationId> {
-        let src = self
-            .src()
-            .ok_or(anyhow::Error::msg("unspecified animation source"))?;
-
-        let asset = self.clone().into();
-        let key = file_key(&project_dir, &path);
-
-        let policy = {
-            let mut writer = writer.lock();
-            if let Some(h) = writer.asset_id(&asset, Some(&key))? {
-                return h
-                    .as_animation()
-                    .context("asset context returned non-animation id");
-            }
-            writer.policy_for(&asset)
-        };
-
-        info!("Baking animation: {}", key);
-
+        compression: AnimationCompression,
+        key: &str,
+    ) -> anyhow::Result<BakedAnimation> {
+        let src = self.src().context("unspecified animation source")?;
         let name = self.name();
         let MeshSource {
             document: doc,
@@ -178,9 +151,9 @@ impl AnimationAsset {
             }
 
             let channel_ty = match &outputs {
-                Outputs::Rotations(rotations) => ChannelType::Rotation,
-                Outputs::Scales(scales) => ChannelType::Scale,
-                Outputs::Translations(translations) => ChannelType::Translation,
+                Outputs::Rotations(_) => ChannelType::Rotation,
+                Outputs::Scales(_) => ChannelType::Scale,
+                Outputs::Translations(_) => ChannelType::Translation,
             };
 
             if !channels_used.insert((name, channel_ty)) {
@@ -211,7 +184,7 @@ impl AnimationAsset {
         }
 
         let animation = Animation::new(channels);
-        let baked = match policy.animation {
+        let baked = match compression {
             AnimationCompression::None => BakedAnimation::Channels(animation),
             AnimationCompression::Acl => {
                 ensure!(
@@ -227,17 +200,7 @@ impl AnimationAsset {
             }
         };
 
-        let mut writer = writer.lock();
-        if let Some(id) = writer.asset_id(&asset, Some(&key))? {
-            return id
-                .as_animation()
-                .context("asset context returned non-animation id");
-        }
-
-        let id = writer.push_animation(baked, policy)?;
-        writer.commit_asset(asset, id, Some(key))?;
-
-        Ok(id)
+        Ok(baked)
     }
 
     /// The bones which were excluded when reading the animation file.

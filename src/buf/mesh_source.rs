@@ -38,7 +38,7 @@ impl MeshSourceCache {
             return Ok(Arc::clone(source));
         }
 
-        // Retain only the most recent file, and only for this Writer's bake lifetime.
+        // Retain only the most recent file for the duration of this bake.
         self.source = None;
         let source = Arc::new(MeshSource::load(path)?);
         self.source = Some((path.to_path_buf(), Arc::clone(&source)));

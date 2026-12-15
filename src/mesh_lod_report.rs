@@ -1,10 +1,11 @@
 use {
     crate::{
-        MeshId, Pak as _, PakBuf,
+        Pak as _, PakBuf,
         mesh::{Geometry, Lod, LodProvenance},
     },
-    anyhow::Context,
+    anyhow::Context as _,
     std::{
+        collections::HashMap,
         fs::File,
         io::{BufWriter, Write},
         path::Path,
@@ -61,7 +62,7 @@ impl PakBuf {
         );
         let mut header = vec![
             "mesh-key",
-            "mesh-id",
+            "mesh-hash",
             "primitive",
             "material-slot",
             "layout",
@@ -107,26 +108,23 @@ impl PakBuf {
             &mut writer,
             &header.into_iter().map(str::to_owned).collect::<Vec<_>>(),
         )?;
-        let mut keys = vec![Vec::new(); self.mesh_count()];
-        for (key, id) in &self.data.ids {
-            if let Some(id) = id.as_mesh() {
-                keys.get_mut(id.0)
-                    .context("report key references an invalid mesh id")?
-                    .push(key.clone());
+        let mut aliases = HashMap::new();
+        for (name, asset) in self.entries() {
+            if let Some(key) = asset.as_mesh() {
+                aliases
+                    .entry(key)
+                    .or_insert_with(Vec::new)
+                    .push(name.to_owned());
             }
         }
-        for (id, mut keys) in keys.into_iter().enumerate() {
-            if keys.is_empty() {
-                keys.push(String::new());
-            }
-            let mesh = self
-                .read_mesh_id(MeshId(id))
-                .context("reading report mesh")?;
-            for key in keys {
+        for key in self.mesh_keys().collect::<Vec<_>>() {
+            let names = aliases.remove(&key).unwrap_or_else(|| vec![String::new()]);
+            let mesh = self.read_mesh(key).context("reading report mesh")?;
+            for name in names {
                 if mesh.primitives().is_empty() {
                     let mut cells = vec![
-                        key.clone(),
-                        id.to_string(),
+                        name.clone(),
+                        key.to_string(),
                         String::new(),
                         String::new(),
                         "base".into(),
@@ -160,8 +158,8 @@ impl PakBuf {
                                     provenance: Option<&LodProvenance>|
                      -> anyhow::Result<()> {
                         let mut cells = vec![
-                            key.clone(),
-                            id.to_string(),
+                            name.clone(),
+                            key.to_string(),
                             idx.to_string(),
                             primitive.material().to_string(),
                             layout,
@@ -220,8 +218,8 @@ impl PakBuf {
                             let lod = snapshot.partition(member.primitive());
                             let geometry = lod.map(Lod::geometry);
                             let mut cells = vec![
-                                key.clone(),
-                                id.to_string(),
+                                name.clone(),
+                                key.to_string(),
                                 member.primitive().0.to_string(),
                                 member.material().to_string(),
                                 group.vertex_type().bits().to_string(),

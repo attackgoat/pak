@@ -1,18 +1,17 @@
 use {
     super::{
-        Asset, Canonicalize, CargoWatches, Writer,
+        Asset, Canonicalize, CargoWatches, Plan,
         bitmap::{BitmapAsset, BitmapSwizzle, MipQuality, MipSemantic},
-        file_key, is_toml, parent, parse_hex_color, parse_hex_scalar,
+        is_toml, parent, parse_hex_color, parse_hex_scalar,
+        writer::StoragePolicy,
     },
     crate::{
-        BitmapId, MaterialId, MaterialInfo, MaterialParameterFlags,
+        MaterialInfo, MaterialParameterFlags,
         bitmap::{Bitmap, BitmapColor, BitmapCompression, BitmapFormat},
     },
     anyhow::{Context as _, bail, ensure},
     image::{DynamicImage, GenericImageView, GrayImage, imageops::FilterType},
-    log::{info, warn},
     ordered_float::OrderedFloat,
-    parking_lot::Mutex,
     serde::{
         Deserialize, Deserializer,
         de::{
@@ -25,9 +24,7 @@ use {
         fmt::Formatter,
         num::FpCategory,
         path::{Path, PathBuf},
-        sync::Arc,
     },
-    tokio::runtime::Runtime,
 };
 
 /// A reference to a `Bitmap` asset, `Bitmap` asset file, three or four channel image source file,
@@ -347,66 +344,18 @@ impl MaterialAsset {
         }
     }
 
-    /// Reads and processes 3D mesh material source files into an existing `.pak` file buffer.
-    pub(super) fn bake(
-        &mut self,
-        rt: &Runtime,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-        path: Option<impl AsRef<Path>>,
-    ) -> anyhow::Result<MaterialId> {
-        // Early-out if we have already baked this material
-        let asset = self.clone().into();
-        let key = path.as_ref().map(|path| file_key(&project_dir, path));
-        if let Some(id) = writer.lock().asset_id(&asset, key.as_deref())? {
-            return id
-                .as_material()
-                .context("asset context returned non-material id");
-        }
-
-        // If a source is given it will be available as a key inside the .pak (sources are not
-        // given if the asset is specified inline - those are only available in the .pak via ID)
-        if let Some(key) = &key {
-            // This material will be accessible using this key
-            info!("Baking material: {}", key);
-        } else {
-            // This material will only be accessible using the ID
-            info!("Baking material: (inline)");
-        }
-
-        let material_info = Writer::with_asset_policy(writer, &asset, || {
-            self.as_material_info(rt, writer, project_dir)
-        })?;
-
-        let mut writer = writer.lock();
-        if let Some(id) = writer.asset_id(&asset, key.as_deref())? {
-            return id
-                .as_material()
-                .context("asset context returned non-material id");
-        }
-
-        let id = writer.push_material(material_info);
-        writer.commit_asset(asset, id, key)?;
-
-        Ok(id)
-    }
-
-    fn as_material_info(
-        &mut self,
-        rt: &Runtime,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
+    pub(super) fn plan(
+        &self,
+        plan: &mut Plan<'_>,
+        policy: StoragePolicy,
     ) -> anyhow::Result<MaterialInfo> {
+        let root = plan.root;
         if self.height.is_some() && self.occlusion.is_some() {
             bail!(
                 "material cannot specify both height and occlusion because they share parameter B"
             );
         }
 
-        let (compress_textures, cargo_watches) = {
-            let writer = writer.lock();
-            (writer.texture_compression(), writer.cargo_watches)
-        };
         let quality = self.mip_quality;
         if quality == MipQuality::High {
             ensure!(
@@ -418,258 +367,69 @@ impl MaterialAsset {
                 "high mip quality does not support height; retain the legacy single-level height policy"
             );
             ensure!(
-                compress_textures,
+                policy.texture_compression,
                 "high material mip quality requires texture-compression = true"
             );
         }
+        let read_bitmap = |src: &Path| -> anyhow::Result<BitmapAsset> {
+            if !is_toml(src) {
+                return Ok(BitmapAsset::new(src));
+            }
+            let mut bitmap = Asset::read(src)?
+                .into_bitmap()
+                .context("expected bitmap asset")?;
+            bitmap.canonicalize(root, parent(src));
+            Ok(bitmap)
+        };
         let color = match &self.color {
-            Some(ColorRef::Asset(bitmap)) => {
-                let writer = writer.clone();
-                let project_dir = project_dir.as_ref().to_path_buf();
-                let bitmap = bitmap
-                    .clone()
-                    .with_material_quality(quality, MipSemantic::Color);
-                ensure!(
-                    !self.alpha_test || bitmap.mip_quality() != MipQuality::High,
-                    "high mip quality does not support alpha-test coverage preservation"
-                );
-
-                rt.spawn_blocking(move || {
-                    bitmap
-                        .with_default_color_compression_if(compress_textures)
-                        .bake(&writer, &project_dir)
-                        .context("Unable to bake color asset bitmap")
-                })
-            }
-            Some(ColorRef::Path(src)) => {
-                let bitmap = if is_toml(src) {
-                    let mut bitmap = Asset::read(src)
-                        .context("Unable to read color bitmap asset")?
-                        .into_bitmap()
-                        .context("Source file should be a bitmap asset")?;
-                    bitmap.canonicalize(&project_dir, parent(src));
-                    bitmap
-                } else {
-                    BitmapAsset::new(src)
-                };
-                let bitmap = bitmap.with_material_quality(quality, MipSemantic::Color);
-                ensure!(
-                    !self.alpha_test || bitmap.mip_quality() != MipQuality::High,
-                    "high mip quality does not support alpha-test coverage preservation"
-                );
-                let writer = writer.clone();
-                let project_dir = project_dir.as_ref().to_path_buf();
-
-                rt.spawn_blocking(move || {
-                    bitmap
-                        .with_default_color_compression_if(compress_textures)
-                        .bake_from_path(&writer, &project_dir, Option::<PathBuf>::None)
-                        .context("Unable to bake color asset bitmap from path")
-                })
-            }
-            &Some(ColorRef::Value(val)) => {
-                let writer = writer.clone();
-
-                rt.spawn_blocking(move || -> anyhow::Result<BitmapId> {
-                    let mut writer = writer.lock();
-                    let asset = Asset::ColorRgba(val, quality);
-                    if let Some(id) = writer.asset_id(&asset, None)? {
-                        id.as_bitmap().context("expected bitmap id for color value")
-                    } else {
-                        let bitmap = Bitmap::new(
-                            BitmapColor::Linear,
-                            BitmapFormat::Rgba,
-                            1,
-                            1,
-                            [
-                                (val[0].0 * u8::MAX as f32) as u8,
-                                (val[1].0 * u8::MAX as f32) as u8,
-                                (val[2].0 * u8::MAX as f32) as u8,
-                                (val[3].0 * u8::MAX as f32) as u8,
-                            ],
-                        );
-                        let bitmap = Self::compress_constant(bitmap, quality);
-                        let policy = writer.policy_for(&asset);
-                        let id = writer.push_bitmap(bitmap, policy)?;
-                        writer.commit_asset(asset, id, None)?;
-                        Ok(id)
-                    }
-                })
-            }
+            Some(ColorRef::Value(val)) => Asset::ColorRgba(*val, quality),
             None => {
-                let writer = writer.clone();
-
-                rt.spawn_blocking(move || -> anyhow::Result<BitmapId> {
-                    let potters_clay =
-                        parse_hex_color("#8C5738").expect("compile-time hex color is valid");
-                    let potters_clay = [
-                        OrderedFloat(potters_clay[0] as f32 / u8::MAX as f32),
-                        OrderedFloat(potters_clay[1] as f32 / u8::MAX as f32),
-                        OrderedFloat(potters_clay[2] as f32 / u8::MAX as f32),
-                        OrderedFloat(1.0),
-                    ];
-                    let mut writer = writer.lock();
-                    let asset = Asset::ColorRgba(potters_clay, quality);
-                    if let Some(id) = writer.asset_id(&asset, None)? {
-                        id.as_bitmap()
-                            .context("expected bitmap id for default color")
-                    } else {
-                        let bitmap = Bitmap::new(
-                            BitmapColor::Linear,
-                            BitmapFormat::Rgba,
-                            1,
-                            1,
-                            [
-                                (potters_clay[0].0 * u8::MAX as f32) as u8,
-                                (potters_clay[1].0 * u8::MAX as f32) as u8,
-                                (potters_clay[2].0 * u8::MAX as f32) as u8,
-                                (potters_clay[3].0 * u8::MAX as f32) as u8,
-                            ],
-                        );
-                        let bitmap = Self::compress_constant(bitmap, quality);
-                        let policy = writer.policy_for(&asset);
-                        let id = writer.push_bitmap(bitmap, policy)?;
-                        writer.commit_asset(asset, id, None)?;
-                        Ok(id)
-                    }
-                })
+                let default = parse_hex_color("#8C5738").expect("valid default color");
+                Asset::ColorRgba(default.map(|v| OrderedFloat(f32::from(v) / 255.0)), quality)
+            }
+            Some(color) => {
+                let bitmap = match color {
+                    ColorRef::Asset(bitmap) => bitmap.clone(),
+                    ColorRef::Path(src) => read_bitmap(src)?,
+                    ColorRef::Value(_) => unreachable!(),
+                }
+                .with_material_quality(quality, MipSemantic::Color);
+                ensure!(
+                    !self.alpha_test || bitmap.mip_quality() != MipQuality::High,
+                    "high mip quality does not support alpha-test coverage preservation"
+                );
+                bitmap.into()
             }
         };
-
+        let color = plan.bitmap(color, policy, false)?;
         let normal = self
             .normal
             .as_ref()
             .map(|normal| {
-                anyhow::Ok(match normal {
-                    NormalRef::Asset(bitmap) => {
-                        let writer = writer.clone();
-                        let project_dir = project_dir.as_ref().to_path_buf();
-                        let mut bitmap = bitmap
-                            .clone()
-                            .with_material_quality(quality, MipSemantic::Normal)
-                            .with_color(BitmapColor::Linear)
-                            .with_swizzle(BitmapSwizzle::RGB)
-                            .with_default_compression_if(compress_textures, BitmapCompression::Bc5);
-
-                        rt.spawn_blocking(move || {
-                            Self::bake_normal_bitmap(
-                                &mut bitmap,
-                                &writer,
-                                &project_dir,
-                                None::<PathBuf>,
-                            )
-                            .context("Unable to bake normal asset bitmap")
-                        })
-                    }
-                    NormalRef::Path(src) => {
-                        let mut bitmap = if is_toml(src) {
-                            let mut bitmap = Asset::read(src)
-                                .context("Unable to read normal bitmap asset")?
-                                .into_bitmap()
-                                .context("Source file should be a bitmap asset")?;
-                            bitmap.canonicalize(&project_dir, parent(src));
-                            bitmap
-                        } else {
-                            BitmapAsset::new(src)
-                        };
-                        let writer = writer.clone();
-                        let project_dir = project_dir.as_ref().to_path_buf();
-
-                        rt.spawn_blocking(move || {
-                            bitmap = bitmap
-                                .with_material_quality(quality, MipSemantic::Normal)
-                                .with_color(BitmapColor::Linear)
-                                .with_swizzle(BitmapSwizzle::RGB)
-                                .with_default_compression_if(
-                                    compress_textures,
-                                    BitmapCompression::Bc5,
-                                );
-                            Self::bake_normal_bitmap(
-                                &mut bitmap,
-                                &writer,
-                                &project_dir,
-                                None::<PathBuf>,
-                            )
-                            .context("Unable to bake normal asset bitmap from path")
-                        })
-                    }
-                })
+                let bitmap = match normal {
+                    NormalRef::Asset(bitmap) => bitmap.clone(),
+                    NormalRef::Path(src) => read_bitmap(src)?,
+                }
+                .with_material_quality(quality, MipSemantic::Normal)
+                .with_color(BitmapColor::Linear)
+                .with_swizzle(BitmapSwizzle::RGB);
+                plan.bitmap(bitmap.into(), policy, true)
             })
             .transpose()?;
-
         let emissive = self
             .emissive
             .as_ref()
             .map(|emissive| {
-                anyhow::Ok(match emissive {
-                    EmissiveRef::Asset(bitmap) => {
-                        let writer = writer.clone();
-                        let project_dir = project_dir.as_ref().to_path_buf();
-                        let bitmap = bitmap
-                            .clone()
-                            .with_swizzle(BitmapSwizzle::RGB)
-                            .with_material_quality(quality, MipSemantic::Color);
-
-                        rt.spawn_blocking(move || -> anyhow::Result<BitmapId> {
-                            bitmap
-                                .with_default_color_compression_if(compress_textures)
-                                .bake(&writer, &project_dir)
-                                .context("Unable to bake emissive asset bitmap")
-                        })
-                    }
-                    EmissiveRef::Path(src) => {
-                        let bitmap = if is_toml(src) {
-                            let mut bitmap = Asset::read(src)
-                                .context("Unable to read emissive bitmap asset")?
-                                .into_bitmap()
-                                .context("Source file should be a bitmap asset")?;
-                            bitmap.canonicalize(&project_dir, parent(src));
-                            bitmap
-                        } else {
-                            BitmapAsset::new(src)
-                        };
-                        let writer = writer.clone();
-                        let project_dir = project_dir.as_ref().to_path_buf();
-
-                        rt.spawn_blocking(move || -> anyhow::Result<BitmapId> {
-                            bitmap
-                                .with_swizzle(BitmapSwizzle::RGB)
-                                .with_material_quality(quality, MipSemantic::Color)
-                                .with_default_color_compression_if(compress_textures)
-                                .bake_from_path(&writer, &project_dir, Option::<PathBuf>::None)
-                                .context("Unable to bake emissive asset bitmap from path")
-                        })
-                    }
+                let bitmap = match emissive {
                     EmissiveRef::Value(val) => {
-                        let writer = writer.clone();
-                        let val = *val;
-
-                        rt.spawn_blocking(move || -> anyhow::Result<BitmapId> {
-                            let mut writer = writer.lock();
-                            let asset = Asset::ColorRgb(val, quality);
-                            if let Some(id) = writer.asset_id(&asset, None)? {
-                                id.as_bitmap().context("expected bitmap id for emissive")
-                            } else {
-                                let bitmap = Bitmap::new(
-                                    BitmapColor::Linear,
-                                    BitmapFormat::Rgb,
-                                    1,
-                                    1,
-                                    [
-                                        (val[0].0 * u8::MAX as f32) as u8,
-                                        (val[1].0 * u8::MAX as f32) as u8,
-                                        (val[2].0 * u8::MAX as f32) as u8,
-                                    ],
-                                );
-                                let bitmap = Self::compress_constant(bitmap, quality);
-                                let policy = writer.policy_for(&asset);
-                                let id = writer.push_bitmap(bitmap, policy)?;
-                                writer.commit_asset(asset, id, None)?;
-                                Ok(id)
-                            }
-                        })
+                        return plan.bitmap(Asset::ColorRgb(*val, quality), policy, false);
                     }
-                })
+                    EmissiveRef::Asset(bitmap) => bitmap.clone(),
+                    EmissiveRef::Path(src) => read_bitmap(src)?,
+                }
+                .with_swizzle(BitmapSwizzle::RGB)
+                .with_material_quality(quality, MipSemantic::Color);
+                plan.bitmap(bitmap.into(), policy, false)
             })
             .transpose()?;
 
@@ -689,209 +449,22 @@ impl MaterialAsset {
         if self.transmission.is_some() {
             params_used |= MaterialParameterFlags::TRANSMISSION;
         }
-        let height_ref = self.height.clone();
-        let metal = self.metal.clone();
-        let occlusion = self.occlusion.clone();
-        let rough = self.rough.clone();
-        let transmission = self.transmission.clone();
-        let params_asset = Asset::MaterialParams(MaterialParams {
-            mip_quality: quality,
-            height: height_ref,
-            metal,
-            occlusion,
-            rough,
-            transmission,
-        });
-        let use_params = !params_used.is_empty();
+        let params = if params_used.is_empty() {
+            None
+        } else {
+            let recipe = Asset::MaterialParams(MaterialParams {
+                mip_quality: quality,
+                height: self.height.clone(),
+                metal: self.metal.clone(),
+                occlusion: self.occlusion.clone(),
+                rough: self.rough.clone(),
+                transmission: self.transmission.clone(),
+            });
+            Some(plan.bitmap(recipe, policy, false)?)
+        };
         if self.landscape {
             params_used |= MaterialParameterFlags::LANDSCAPE;
         }
-        let params = use_params.then(|| {
-            let project_dir = project_dir.as_ref().to_path_buf();
-            let writer = writer.clone();
-            let height_ref = self.height.clone();
-            let preserve_height = height_ref.is_some();
-            let metal = self.metal.clone();
-            let occlusion = self.occlusion.clone();
-            let rough = self.rough.clone();
-            let transmission = self.transmission.clone();
-
-            rt.spawn_blocking(move || {
-                if let Some(id) = writer.lock().asset_id(&params_asset, None)? {
-                    return id.as_bitmap().context("expected bitmap id for params");
-                }
-
-                let mut metal_image = DynamicImage::ImageLuma8(
-                    Self::scalar_ref_into_gray_image(&metal, &project_dir, 0, quality, cargo_watches)
-                        .context("Unable to create metal bitmap buf")?,
-                );
-                let mut rough_image = DynamicImage::ImageLuma8(
-                    Self::scalar_ref_into_gray_image(
-                        &rough,
-                        &project_dir,
-                        u8::MAX,
-                        quality,
-                        cargo_watches,
-                    )
-                    .context("Unable to create rough bitmap buf")?,
-                );
-                let parameter_b_default = if occlusion.is_some() { u8::MAX } else { 0 };
-                let parameter_b = height_ref.or(occlusion);
-                let mut parameter_b_image = DynamicImage::ImageLuma8(
-                    Self::scalar_ref_into_gray_image(
-                        &parameter_b,
-                        &project_dir,
-                        parameter_b_default,
-                        quality,
-                        cargo_watches,
-                    )
-                    .context("Unable to create height or occlusion bitmap buf")?,
-                );
-                let mut transmission_image = DynamicImage::ImageLuma8(
-                    Self::scalar_ref_into_gray_image(
-                        &transmission,
-                        &project_dir,
-                        0,
-                        quality,
-                        cargo_watches,
-                    )
-                    .context("Unable to create transmission bitmap buf")?,
-                );
-
-                let width = metal_image
-                    .width()
-                    .max(rough_image.width())
-                    .max(parameter_b_image.width())
-                    .max(transmission_image.width());
-                let height = metal_image
-                    .height()
-                    .max(rough_image.height())
-                    .max(parameter_b_image.height())
-                    .max(transmission_image.height());
-
-                if quality == MipQuality::High {
-                    for image in [&metal_image, &rough_image, &parameter_b_image, &transmission_image] {
-                        ensure!(image.dimensions() == (width, height) || image.dimensions() == (1, 1),
-                            "high packed parameter inputs must share native dimensions (or be 1x1 constants); resize is unsupported");
-                    }
-                }
-
-                if metal_image.width() != width || metal_image.height() != height {
-                    let filter_ty = if metal_image.width() == 1 && metal_image.height() == 1 {
-                        FilterType::Nearest
-                    } else {
-                        FilterType::CatmullRom
-                    };
-
-                    metal_image = metal_image.resize_to_fill(width, height, filter_ty);
-                }
-
-                if rough_image.width() != width || rough_image.height() != height {
-                    let filter_ty = if rough_image.width() == 1 && rough_image.height() == 1 {
-                        FilterType::Nearest
-                    } else {
-                        FilterType::CatmullRom
-                    };
-
-                    rough_image = rough_image.resize_to_fill(width, height, filter_ty);
-                }
-
-                if parameter_b_image.width() != width || parameter_b_image.height() != height {
-                    let filter_ty =
-                        if parameter_b_image.width() == 1 && parameter_b_image.height() == 1 {
-                            FilterType::Nearest
-                        } else {
-                            FilterType::CatmullRom
-                        };
-
-                    parameter_b_image = parameter_b_image.resize_to_fill(width, height, filter_ty);
-                }
-
-                if transmission_image.width() != width || transmission_image.height() != height {
-                    let filter_ty =
-                        if transmission_image.width() == 1 && transmission_image.height() == 1 {
-                            FilterType::Nearest
-                        } else {
-                            FilterType::CatmullRom
-                        };
-
-                    transmission_image =
-                        transmission_image.resize_to_fill(width, height, filter_ty);
-                }
-
-                let mut params = Vec::with_capacity((4 * width * height) as usize);
-
-                for y in 0..height {
-                    for x in 0..width {
-                        params.push(metal_image.get_pixel(x, y).0[0]);
-                        params.push(rough_image.get_pixel(x, y).0[0]);
-                        params.push(parameter_b_image.get_pixel(x, y).0[0]);
-                        params.push(transmission_image.get_pixel(x, y).0[0]);
-                    }
-                }
-
-                let mut writer = writer.lock();
-
-                if let Some(id) = writer.asset_id(&params_asset, None)? {
-                    id.as_bitmap().context("expected bitmap id for params")
-                } else {
-                    let mip_levels = if compress_textures && !preserve_height {
-                        u32::BITS - width.max(height).leading_zeros()
-                    } else {
-                        1
-                    };
-                    let params = Bitmap::new(
-                        BitmapColor::Linear,
-                        BitmapFormat::Rgba,
-                        width,
-                        mip_levels,
-                        params,
-                    );
-                    // BC1 supplies an implicit alpha of one, which would turn absent
-                    // transmission into full transmission in consumers of the packed map.
-                    let compression = BitmapCompression::Bc3;
-                    // BC3 color endpoints couple RGB channels and visibly leak
-                    // roughness into an independently authored height map.
-                    let params = if compress_textures && !preserve_height {
-                        let compressed = if quality == MipQuality::High {
-                            BitmapAsset::compress_with_quality(&params, compression, quality, MipSemantic::Data)
-                        } else {
-                            BitmapAsset::compress(&params, compression)
-                        };
-                        params.with_compressed(compressed)
-                    } else {
-                        params
-                    };
-                    let policy = writer.policy_for(&params_asset);
-                    let id = writer.push_bitmap(params, policy)?;
-                    writer.commit_asset(params_asset, id, None)?;
-                    Ok(id)
-                }
-            })
-        });
-
-        let (color, emissive, normal, params) = rt
-            .block_on(async move {
-                let color = color.await.context("color task failed")??;
-                let emissive = if let Some(emissive) = emissive {
-                    Some(emissive.await.context("emissive task failed")??)
-                } else {
-                    None
-                };
-                let normal = if let Some(normal) = normal {
-                    normal.await.context("normal task failed")??
-                } else {
-                    None
-                };
-                let params = if let Some(params) = params {
-                    Some(params.await.context("params task failed")??)
-                } else {
-                    None
-                };
-
-                anyhow::Ok((color, emissive, normal, params))
-            })
-            .context("material bake tasks failed")?;
 
         Ok(MaterialInfo {
             alpha_test: self.alpha_test,
@@ -909,7 +482,23 @@ impl MaterialAsset {
         })
     }
 
-    fn compress_constant(bitmap: Bitmap, quality: MipQuality) -> Bitmap {
+    pub(super) fn constant<const N: usize>(
+        val: [OrderedFloat<f32>; N],
+        quality: MipQuality,
+    ) -> Bitmap {
+        let format = if N == 3 {
+            BitmapFormat::Rgb
+        } else {
+            BitmapFormat::Rgba
+        };
+        let bitmap = Bitmap::new(
+            BitmapColor::Linear,
+            format,
+            1,
+            1,
+            val.map(|v| (v.0 * 255.0) as u8),
+        );
+
         if quality == MipQuality::High {
             let compression = if bitmap.format().has_alpha() {
                 BitmapCompression::Bc3
@@ -928,40 +517,8 @@ impl MaterialAsset {
         }
     }
 
-    fn bake_normal_bitmap(
-        bitmap: &mut BitmapAsset,
-        writer: &Arc<Mutex<Writer>>,
-        project_dir: impl AsRef<Path>,
-        path: Option<impl AsRef<Path>>,
-    ) -> anyhow::Result<Option<BitmapId>> {
-        // High BC5 reconstructs positive Z from RG; source B and average direction
-        // are not validity criteria (a cancelling vector field is valid).
-        if bitmap.mip_quality() == MipQuality::High {
-            return bitmap.bake_from_path(writer, project_dir, path).map(Some);
-        }
-
-        let cargo_watches = writer.lock().cargo_watches;
-        let bitmap_buf = bitmap
-            .as_bitmap_buf_with_watches(cargo_watches)
-            .context("Unable to create normal bitmap buf")?;
-
-        if Self::normal_bitmap_is_valid(&bitmap_buf) {
-            bitmap.bake_from_path(writer, project_dir, path).map(Some)
-        } else {
-            if let Some(src) = bitmap.src() {
-                warn!(
-                    "Invalid normal map {}; treating material as having no normal map",
-                    src.display()
-                );
-            } else {
-                warn!("Invalid inline normal map; treating material as having no normal map");
-            }
-
-            Ok(None)
-        }
-    }
-
-    fn normal_bitmap_is_valid(bitmap: &Bitmap) -> bool {
+    // High BC5 normals reconstruct Z from RG, so this test only applies to legacy maps.
+    pub(super) fn normal_bitmap_is_valid(bitmap: &Bitmap) -> bool {
         if bitmap.format().byte_len() < BitmapFormat::Rgb.byte_len() {
             return false;
         }
@@ -1033,6 +590,169 @@ impl MaterialAsset {
             .context("unable to create gray image from bitmap")?;
 
         Ok(image)
+    }
+}
+
+impl MaterialParams {
+    pub(super) fn bake(
+        &self,
+        project_dir: &Path,
+        compress_textures: bool,
+        cargo_watches: CargoWatches,
+    ) -> anyhow::Result<Bitmap> {
+        let quality = self.mip_quality;
+        let preserve_height = self.height.is_some();
+        let mut metal_image = DynamicImage::ImageLuma8(
+            MaterialAsset::scalar_ref_into_gray_image(
+                &self.metal,
+                project_dir,
+                0,
+                quality,
+                cargo_watches,
+            )
+            .context("Unable to create metal bitmap buf")?,
+        );
+        let mut rough_image = DynamicImage::ImageLuma8(
+            MaterialAsset::scalar_ref_into_gray_image(
+                &self.rough,
+                project_dir,
+                u8::MAX,
+                quality,
+                cargo_watches,
+            )
+            .context("Unable to create rough bitmap buf")?,
+        );
+        let parameter_b_default = if self.occlusion.is_some() { u8::MAX } else { 0 };
+        let parameter_b = if preserve_height {
+            &self.height
+        } else {
+            &self.occlusion
+        };
+        let mut parameter_b_image = DynamicImage::ImageLuma8(
+            MaterialAsset::scalar_ref_into_gray_image(
+                parameter_b,
+                project_dir,
+                parameter_b_default,
+                quality,
+                cargo_watches,
+            )
+            .context("Unable to create height or occlusion bitmap buf")?,
+        );
+        let mut transmission_image = DynamicImage::ImageLuma8(
+            MaterialAsset::scalar_ref_into_gray_image(
+                &self.transmission,
+                project_dir,
+                0,
+                quality,
+                cargo_watches,
+            )
+            .context("Unable to create transmission bitmap buf")?,
+        );
+
+        let width = metal_image
+            .width()
+            .max(rough_image.width())
+            .max(parameter_b_image.width())
+            .max(transmission_image.width());
+        let height = metal_image
+            .height()
+            .max(rough_image.height())
+            .max(parameter_b_image.height())
+            .max(transmission_image.height());
+
+        if quality == MipQuality::High {
+            for image in [
+                &metal_image,
+                &rough_image,
+                &parameter_b_image,
+                &transmission_image,
+            ] {
+                ensure!(
+                    image.dimensions() == (width, height) || image.dimensions() == (1, 1),
+                    "high packed parameter inputs must share native dimensions (or be 1x1 constants); resize is unsupported"
+                );
+            }
+        }
+
+        if metal_image.width() != width || metal_image.height() != height {
+            let filter_ty = if metal_image.width() == 1 && metal_image.height() == 1 {
+                FilterType::Nearest
+            } else {
+                FilterType::CatmullRom
+            };
+
+            metal_image = metal_image.resize_to_fill(width, height, filter_ty);
+        }
+
+        if rough_image.width() != width || rough_image.height() != height {
+            let filter_ty = if rough_image.width() == 1 && rough_image.height() == 1 {
+                FilterType::Nearest
+            } else {
+                FilterType::CatmullRom
+            };
+
+            rough_image = rough_image.resize_to_fill(width, height, filter_ty);
+        }
+
+        if parameter_b_image.width() != width || parameter_b_image.height() != height {
+            let filter_ty = if parameter_b_image.width() == 1 && parameter_b_image.height() == 1 {
+                FilterType::Nearest
+            } else {
+                FilterType::CatmullRom
+            };
+
+            parameter_b_image = parameter_b_image.resize_to_fill(width, height, filter_ty);
+        }
+
+        if transmission_image.width() != width || transmission_image.height() != height {
+            let filter_ty = if transmission_image.width() == 1 && transmission_image.height() == 1 {
+                FilterType::Nearest
+            } else {
+                FilterType::CatmullRom
+            };
+
+            transmission_image = transmission_image.resize_to_fill(width, height, filter_ty);
+        }
+
+        let mut params = Vec::with_capacity((4 * width * height) as usize);
+
+        for y in 0..height {
+            for x in 0..width {
+                params.push(metal_image.get_pixel(x, y).0[0]);
+                params.push(rough_image.get_pixel(x, y).0[0]);
+                params.push(parameter_b_image.get_pixel(x, y).0[0]);
+                params.push(transmission_image.get_pixel(x, y).0[0]);
+            }
+        }
+
+        let mip_levels = if compress_textures && !preserve_height {
+            u32::BITS - width.max(height).leading_zeros()
+        } else {
+            1
+        };
+        let params = Bitmap::new(
+            BitmapColor::Linear,
+            BitmapFormat::Rgba,
+            width,
+            mip_levels,
+            params,
+        );
+        // BC1 supplies an implicit alpha of one, which would turn absent
+        // transmission into full transmission in consumers of the packed map.
+        let compression = BitmapCompression::Bc3;
+        // BC3 color endpoints couple RGB channels and visibly leak
+        // roughness into an independently authored height map.
+        let params = if compress_textures && !preserve_height {
+            let compressed = if quality == MipQuality::High {
+                BitmapAsset::compress_with_quality(&params, compression, quality, MipSemantic::Data)
+            } else {
+                BitmapAsset::compress(&params, compression)
+            };
+            params.with_compressed(compressed)
+        } else {
+            params
+        };
+        Ok(params)
     }
 }
 
@@ -1266,7 +986,10 @@ impl Canonicalize for ScalarRef {
 mod test {
     use {
         super::*,
-        crate::{Pak as _, PakBuf, buf::writer::StoragePolicy},
+        crate::{
+            Pak as _, PakBuf,
+            buf::{Imports, Writer},
+        },
         ordered_float::OrderedFloat,
     };
 
@@ -1284,20 +1007,19 @@ mod test {
             "[bitmap]\nsrc = 'source.png'\ncolor = 'linear'\ncompression = 'bc5'\n",
         )
         .unwrap();
-        let rt = Runtime::new().unwrap();
-        let writer = Arc::new(Mutex::new(Writer::default()));
-        writer.lock().set_active_policy(StoragePolicy {
+        let mut plan = Plan::new(root);
+        let policy = StoragePolicy {
             texture_compression: true,
             ..Default::default()
-        });
+        };
         let recipe = "color = { src = 'source.png' }\nnormal = 'source.toml'\nemissive = 'source.png'\nmetal = { src = 'source.png', swizzle = 'r' }\nrough = { src = 'source.png', swizzle = 'g' }\nocclusion = { src = 'source.png', swizzle = 'b' }\ntransmission = 0.25\n";
         let mut legacy: MaterialAsset = toml::from_str(recipe).unwrap();
         assert_eq!(legacy.mip_quality, MipQuality::Default);
         legacy.canonicalize(root, root);
         let mut high = legacy.clone();
         high.mip_quality = MipQuality::High;
-        let a = legacy.as_material_info(&rt, &writer, root).unwrap();
-        let b = high.as_material_info(&rt, &writer, root).unwrap();
+        let a = legacy.plan(&mut plan, policy).unwrap();
+        let b = high.plan(&mut plan, policy).unwrap();
         let mut inline = high.clone();
         inline.normal = Some(NormalRef::Asset(
             BitmapAsset::new(root.join("source.png"))
@@ -1308,7 +1030,7 @@ mod test {
             root.join("source.png"),
         )));
         inline.color = Some(ColorRef::Path(root.join("source.png")));
-        let c = inline.as_material_info(&rt, &writer, root).unwrap();
+        let c = inline.plan(&mut plan, policy).unwrap();
         assert_eq!(b.normal, c.normal);
         assert_eq!(b.color, c.color);
         assert_eq!(b.emissive, c.emissive);
@@ -1321,12 +1043,13 @@ mod test {
             .with_color(BitmapColor::Linear)
             .with_swizzle(BitmapSwizzle::RGB)
             .with_compression(BitmapCompression::Bc5)
-            .with_mip_quality(MipQuality::High)
-            .bake(&writer, root)
-            .unwrap();
+            .with_mip_quality(MipQuality::High);
+        let standalone = plan.bitmap(standalone.into(), policy, false).unwrap();
         assert_ne!(Some(standalone), b.normal);
         let dst = root.join("test.pak");
-        writer.lock().write(&dst).unwrap();
+        let mut writer = Writer::default();
+        plan.bake(&Imports::default(), &mut writer).unwrap();
+        writer.write(&dst).unwrap();
         let mut pak = PakBuf::open(dst).unwrap();
         for (legacy, high, semantic) in [
             (a.color, b.color, MipSemantic::Color),
@@ -1334,9 +1057,9 @@ mod test {
             (a.normal.unwrap(), b.normal.unwrap(), MipSemantic::Normal),
             (a.params.unwrap(), b.params.unwrap(), MipSemantic::Data),
         ] {
-            let raw = pak.read_bitmap_id(high).unwrap();
-            assert_eq!(raw.pixels(), pak.read_bitmap_id(legacy).unwrap().pixels());
-            let compressed = pak.read_compressed_bitmap_id(high).unwrap().unwrap();
+            let raw = pak.read_bitmap(high).unwrap();
+            assert_eq!(raw.pixels(), pak.read_bitmap(legacy).unwrap().pixels());
+            let compressed = pak.read_compressed_bitmap(high).unwrap().unwrap();
             assert_eq!(
                 compressed
                     .mips()
@@ -1354,8 +1077,8 @@ mod test {
             for (actual, expected) in compressed.mips().iter().zip(expected.mips()) {
                 assert_eq!(actual.bytes(), expected.bytes());
             }
-            let legacy_raw = pak.read_bitmap_id(legacy).unwrap();
-            let legacy_compressed = pak.read_compressed_bitmap_id(legacy).unwrap().unwrap();
+            let legacy_raw = pak.read_bitmap(legacy).unwrap();
+            let legacy_compressed = pak.read_compressed_bitmap(legacy).unwrap().unwrap();
             let expected = BitmapAsset::compress(&legacy_raw, legacy_compressed.format());
             for (actual, expected) in legacy_compressed.mips().iter().zip(expected.mips()) {
                 assert_eq!(actual.bytes(), expected.bytes());
@@ -1380,7 +1103,18 @@ mod test {
     fn high_material_limits_and_scalar_policy_are_explicit() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let rt = Runtime::new().unwrap();
+        let bake = |mut material: MaterialAsset, compress| {
+            material.canonicalize(root, root);
+            let mut plan = Plan::new(root);
+            material.plan(
+                &mut plan,
+                StoragePolicy {
+                    texture_compression: compress,
+                    ..Default::default()
+                },
+            )?;
+            plan.bake(&Imports::default(), &mut Writer::default())
+        };
         assert!(toml::from_str::<MaterialAsset>("mip-quality = 'unknown'").is_err());
         for (recipe, compress, message) in [
             ("alpha-test = true", true, "alpha-test"),
@@ -1402,14 +1136,9 @@ mod test {
                 "require bc5",
             ),
         ] {
-            let writer = Arc::new(Mutex::new(Writer::default()));
-            writer.lock().set_active_policy(StoragePolicy {
-                texture_compression: compress,
-                ..Default::default()
-            });
-            let mut material: MaterialAsset =
+            let material: MaterialAsset =
                 toml::from_str(&format!("mip-quality = 'high'\n{recipe}")).unwrap();
-            let error = material.as_material_info(&rt, &writer, root).unwrap_err();
+            let error = bake(material, compress).unwrap_err();
             assert!(format!("{error:#}").contains(message), "{error:#}");
         }
         std::fs::write(
@@ -1438,21 +1167,13 @@ mod test {
         image::GrayImage::new(3, 1)
             .save(root.join("large.png"))
             .unwrap();
-        let writer = Arc::new(Mutex::new(Writer::default()));
-        writer.lock().set_active_policy(StoragePolicy {
-            texture_compression: true,
-            ..Default::default()
-        });
-        let mut material: MaterialAsset =
+        let material: MaterialAsset =
             toml::from_str("mip-quality = 'high'\nmetal = 'small.png'\nrough = 'large.png'")
                 .unwrap();
-        material.canonicalize(root, root);
+        let error = bake(material, true).unwrap_err();
         assert!(
-            format!(
-                "{:#}",
-                material.as_material_info(&rt, &writer, root).unwrap_err()
-            )
-            .contains("share native dimensions")
+            format!("{error:#}").contains("share native dimensions"),
+            "{error:#}"
         );
     }
 

@@ -25,11 +25,15 @@ use {
     bitflags::bitflags,
     log::{trace, warn},
     paste::paste,
-    serde::{Deserialize, Serialize, de::DeserializeOwned},
+    serde::{
+        Deserialize, Deserializer, Serialize,
+        de::{DeserializeOwned, Error as _, MapAccess, Visitor},
+    },
     std::{
-        collections::BTreeMap,
-        fmt::{Debug, Formatter},
+        collections::{BTreeMap, HashMap},
+        fmt::{Debug, Display, Formatter},
         fs::File,
+        hash::Hash,
         io::{BufReader, Cursor, Error, ErrorKind, Read, Seek, SeekFrom},
         marker::PhantomData,
         mem::size_of,
@@ -91,23 +95,139 @@ fn read_hash_trailer(reader: &mut impl Read) -> Result<u64, Error> {
     }
 }
 
+/// Only the ordered rows belong to the wire format. The index is local to this process.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+struct Table<K, V> {
+    rows: Vec<(K, V)>,
+    #[serde(skip)]
+    index: HashMap<K, usize>,
+}
+
+impl<K, V> Default for Table<K, V> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+}
+
+impl<'de, K, V> Deserialize<'de> for Table<K, V>
+where
+    K: Copy + Deserialize<'de> + Display + Eq + Hash,
+    V: Deserialize<'de>,
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let rows = Vec::<(K, V)>::deserialize(deserializer)?;
+        let mut index = HashMap::with_capacity(rows.len());
+        for (idx, &(key, _)) in rows.iter().enumerate() {
+            if index.insert(key, idx).is_some() {
+                return Err(D::Error::custom(format_args!("duplicate pak key {key}")));
+            }
+        }
+
+        Ok(Self { rows, index })
+    }
+}
+
+impl<K: Copy + Display + Eq + Hash, V> Table<K, V> {
+    fn get(&self, key: K) -> Option<&V> {
+        let &idx = self.index.get(&key)?;
+        Some(&self.rows[idx].1)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = K> {
+        self.rows.iter().map(|&(key, _)| key)
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn require(&self, key: K, reference: &str) -> Result<&V, Error> {
+        self.get(key).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!("unknown {reference} key {key}"),
+            )
+        })
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.rows.iter().map(|(_, value)| value)
+    }
+}
+
+#[cfg(any(feature = "bake", test))]
+impl<K: Copy + Display + Eq + Hash, V> Table<K, V> {
+    fn get_mut(&mut self, key: K) -> Option<&mut V> {
+        let &idx = self.index.get(&key)?;
+        Some(&mut self.rows[idx].1)
+    }
+
+    fn insert(&mut self, key: K, value: V) -> std::io::Result<()> {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.index.entry(key) else {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("duplicate pak key {key}"),
+            ));
+        };
+        entry.insert(self.rows.len());
+        self.rows.push((key, value));
+        Ok(())
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.rows.iter_mut().map(|(_, value)| value)
+    }
+}
+
+// BTreeMap's default deserializer would silently replace duplicate aliases.
+fn deserialize_aliases<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, AssetKey>, D::Error> {
+    struct Aliases;
+
+    impl<'de> Visitor<'de> for Aliases {
+        type Value = BTreeMap<String, AssetKey>;
+
+        fn expecting(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique pak aliases")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut aliases = BTreeMap::new();
+            while let Some((name, key)) = map.next_entry()? {
+                if aliases.insert(name, key).is_some() {
+                    return Err(A::Error::custom("duplicate pak alias"));
+                }
+            }
+            Ok(aliases)
+        }
+    }
+
+    deserializer.deserialize_map(Aliases)
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Data {
     // These fields are handled by bincode serialization as-is
     generation: [u8; 32],
     segments: Vec<SegmentMeta>,
-    ids: BTreeMap<String, Id>,
-    materials: Vec<MaterialInfo>,
+    #[serde(deserialize_with = "deserialize_aliases")]
+    aliases: BTreeMap<String, AssetKey>,
+    materials: Table<MaterialKey, MaterialInfo>,
     opacity_micromap_infos: Vec<OpacityMicromapInfo>,
 
     // These fields are loaded on demand
-    anims: Vec<AnimationData>,
-    bitmap_fonts: Vec<DataRef<BitmapFont>>,
-    bitmaps: Vec<BitmapData>,
-    blobs: Vec<DataRef<Vec<u8>>>,
-    meshes: Vec<DataRef<Mesh>>,
-    opacity_micromaps: Vec<DataRef<OpacityMicromap>>,
-    scenes: Vec<DataRef<Scene>>,
+    anims: Table<AnimationKey, AnimationData>,
+    bitmap_fonts: Table<BitmapFontKey, DataRef<BitmapFont>>,
+    bitmaps: Table<BitmapKey, BitmapData>,
+    blobs: Table<BlobKey, DataRef<Vec<u8>>>,
+    meshes: Table<MeshKey, DataRef<Mesh>>,
+    opacity_micromaps: Table<OpacityMicromapPayloadKey, DataRef<OpacityMicromap>>,
+    scenes: Table<SceneKey, DataRef<Scene>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -118,7 +238,6 @@ struct SegmentMeta {
     hash: u64,
 }
 
-// Variant zero has exactly the V1.11 DataRef::Ref(DataRange) wire layout.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum AnimationData {
     Channels(DataRange),
@@ -168,6 +287,12 @@ impl<T> DataRef<T> {
     }
 }
 
+impl<K: Copy + Display + Eq + Hash, V> Table<K, DataRef<V>> {
+    fn data_range(&self, key: K) -> Result<DataRange, Error> {
+        self.get(key).ok_or(ErrorKind::InvalidInput)?.data_range()
+    }
+}
+
 fn valid_segment_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -184,21 +309,56 @@ impl<T> Debug for DataRef<T> {
     }
 }
 
-macro_rules! id_enum {
-    ($($variant:ident),*) => {
-        paste::paste! {
-            #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-            enum Id {
+macro_rules! hash_key {
+    ($name:ident) => {
+        #[derive(
+            Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(u64);
+
+        impl $name {
+            pub const fn from_hash(hash: u64) -> Self {
+                Self(hash)
+            }
+
+            pub const fn hash_value(self) -> u64 {
+                self.0
+            }
+        }
+
+        impl Display for $name {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{:016x}", self.0)
+            }
+        }
+    };
+}
+
+macro_rules! asset_keys {
+    ($($variant:ident => $table:ident),* $(,)?) => {
+        paste! {
+            $(hash_key!([<$variant Key>]);)*
+
+            /// A typed key for an asset that can be named in the pak.
+            #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+            pub enum AssetKey {
                 $(
-                    $variant([<$variant Id>]),
+                    $variant([<$variant Key>]),
                 )*
             }
 
-            impl Id {
+            impl AssetKey {
+                fn exists_in(self, data: &Data) -> bool {
+                    match self {
+                        $(Self::$variant(key) => data.$table.get(key).is_some(),)*
+                    }
+                }
+
                 $(
-                    fn [<as_ $variant:snake>](&self) -> Option<[<$variant Id>]> {
+                    pub const fn [<as_ $variant:snake>](&self) -> Option<[<$variant Key>]> {
                         match self {
-                            Self::$variant(id) => Some(*id),
+                            Self::$variant(key) => Some(*key),
                             _ => None,
                         }
                     }
@@ -206,9 +366,9 @@ macro_rules! id_enum {
             }
 
             $(
-                impl From<[<$variant Id>]> for Id {
-                    fn from(id: [<$variant Id>]) -> Self {
-                        Self::$variant(id)
+                impl From<[<$variant Key>]> for AssetKey {
+                    fn from(key: [<$variant Key>]) -> Self {
+                        Self::$variant(key)
                     }
                 }
             )*
@@ -216,26 +376,16 @@ macro_rules! id_enum {
     };
 }
 
-id_enum!(Animation, Bitmap, BitmapFont, Blob, Material, Mesh, Scene);
-
-macro_rules! id_struct {
-    ($name: ident) => {
-        paste! {
-            #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, PartialOrd, Ord,
-                Serialize)]
-            pub struct [<$name Id>](pub usize);
-        }
-    };
-}
-
-id_struct!(Animation);
-id_struct!(Bitmap);
-id_struct!(BitmapFont);
-id_struct!(Blob);
-id_struct!(Material);
-id_struct!(Mesh);
-id_struct!(OpacityMicromap);
-id_struct!(Scene);
+asset_keys!(
+    Animation => anims,
+    Bitmap => bitmaps,
+    BitmapFont => bitmap_fonts,
+    Blob => blobs,
+    Material => materials,
+    Mesh => meshes,
+    Scene => scenes,
+);
+hash_key!(OpacityMicromapPayloadKey);
 
 /// Holds bitmap handles to match what was setup in the asset `.toml` file.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -244,16 +394,16 @@ pub struct MaterialInfo {
     pub alpha_test: bool,
 
     /// Three or four channel base color, aka albedo or diffuse, of the material.
-    pub color: BitmapId,
+    pub color: BitmapKey,
 
     /// A standard three channel emissive color map.
-    pub emissive: Option<BitmapId>,
+    pub emissive: Option<BitmapKey>,
 
     /// A standard three channel normal map.
-    pub normal: Option<BitmapId>,
+    pub normal: Option<BitmapKey>,
 
     /// Optional RGBA material parameter map: metal, rough, height or occlusion, transmission.
-    pub params: Option<BitmapId>,
+    pub params: Option<BitmapKey>,
 
     /// Compact authored material properties and parameter-channel usage.
     pub params_used: MaterialParameterFlags,
@@ -281,141 +431,47 @@ bitflags! {
     }
 }
 
+/// Resolve an asset name once, then use its typed key to read the payload.
+/// References inside the archive already carry keys, including for unnamed assets.
 pub trait Pak {
-    // --- "Get by id" functions
+    // --- Look up typed keys by name
 
-    /// Gets the pak-unique `AnimationId` corresponding to the given key, if one exists.
-    fn animation_id(&self, key: impl AsRef<str>) -> Option<AnimationId>;
+    fn animation(&self, name: impl AsRef<str>) -> Option<AnimationKey>;
 
-    /// Gets the pak-unique `BitmapFontId` corresponding to the given key, if one exists.
-    fn bitmap_font_id(&self, key: impl AsRef<str>) -> Option<BitmapFontId>;
+    fn bitmap_font(&self, name: impl AsRef<str>) -> Option<BitmapFontKey>;
 
-    /// Gets the pak-unique `BitmapId` corresponding to the given key, if one exists.
-    fn bitmap_id(&self, key: impl AsRef<str>) -> Option<BitmapId>;
+    fn bitmap(&self, name: impl AsRef<str>) -> Option<BitmapKey>;
 
-    /// Gets the pak-unique `BlobId` corresponding to the given key, if one exists.
-    fn blob_id(&self, key: impl AsRef<str>) -> Option<BlobId>;
+    fn blob(&self, name: impl AsRef<str>) -> Option<BlobKey>;
 
-    /// Gets the pak-unique `MaterialId` corresponding to the given key, if one exists.
-    fn material_id(&self, key: impl AsRef<str>) -> Option<MaterialId>;
+    fn material(&self, name: impl AsRef<str>) -> Option<MaterialKey>;
 
-    /// Gets the pak-unique `MeshId` corresponding to the given key, if one exists.
-    fn mesh_id(&self, key: impl AsRef<str>) -> Option<MeshId>;
+    fn mesh(&self, name: impl AsRef<str>) -> Option<MeshKey>;
 
-    /// Gets the pak-unique `SceneId` corresponding to the given key, if one exists.
-    fn scene_id(&self, key: impl AsRef<str>) -> Option<SceneId>;
+    fn scene(&self, name: impl AsRef<str>) -> Option<SceneKey>;
 
-    // --- "Read" functions
+    // --- Read by key, including assets without names
 
     /// Reads ordinary channels, automatically decoding compressed animations.
-    fn read_animation_id(&mut self, id: impl Into<AnimationId>) -> Result<Animation, Error>;
+    fn read_animation(&mut self, key: impl Into<AnimationKey>) -> Result<Animation, Error>;
 
-    /// Reads the corresponding bitmap for the given ID.
-    fn read_bitmap_font_id(&mut self, id: impl Into<BitmapFontId>) -> Result<BitmapFont, Error>;
+    fn read_bitmap_font(&mut self, key: impl Into<BitmapFontKey>) -> Result<BitmapFont, Error>;
 
-    /// Reads the corresponding bitmap for the given ID.
-    fn read_bitmap_id(&mut self, id: impl Into<BitmapId>) -> Result<Bitmap, Error>;
+    fn read_bitmap(&mut self, key: impl Into<BitmapKey>) -> Result<Bitmap, Error>;
 
-    /// Gets the corresponding blob for the given ID.
-    fn read_blob_id(&mut self, id: impl Into<BlobId>) -> Result<Vec<u8>, Error>;
+    fn read_blob(&mut self, key: impl Into<BlobKey>) -> Result<Vec<u8>, Error>;
 
     /// Opens a seekable reader over the corresponding blob payload.
     ///
     /// This is experimental and only supports blobs without outer payload compression. The reader
     /// skips the bincode length prefix and exposes only the byte payload.
-    fn stream_blob_id(&self, id: impl Into<BlobId>) -> Result<BlobStream, Error>;
+    fn stream_blob(&self, key: impl Into<BlobKey>) -> Result<BlobStream, Error>;
 
-    /// Gets the material for the given handle, if one exists.
-    fn read_material_id(&self, id: impl Into<MaterialId>) -> Option<MaterialInfo>;
+    fn read_material(&self, key: impl Into<MaterialKey>) -> Option<MaterialInfo>;
 
-    /// Gets the corresponding mesh for the given ID.
-    fn read_mesh_id(&mut self, id: impl Into<MeshId>) -> Result<Mesh, Error>;
+    fn read_mesh(&mut self, key: impl Into<MeshKey>) -> Result<Mesh, Error>;
 
-    /// Gets the corresponding scene for the given ID.
-    fn read_scene_id(&mut self, id: impl Into<SceneId>) -> Result<Scene, Error>;
-
-    // --- Convenience functions
-
-    /// Gets the material corresponding to the given key, if one exists.
-    fn read_material(&self, key: impl AsRef<str>) -> Option<MaterialInfo> {
-        trace!("Reading material {}", key.as_ref());
-
-        if let Some(id) = self.material_id(key) {
-            self.read_material_id(id)
-        } else {
-            None
-        }
-    }
-
-    fn read_animation(&mut self, key: impl AsRef<str>) -> Result<Animation, Error> {
-        trace!("Reading animation {}", key.as_ref());
-
-        if let Some(h) = self.animation_id(key) {
-            self.read_animation_id(h)
-        } else {
-            Err(Error::from(ErrorKind::InvalidInput))
-        }
-    }
-
-    fn read_bitmap_font(&mut self, key: impl AsRef<str>) -> Result<BitmapFont, Error> {
-        trace!("Reading bitmap font {}", key.as_ref());
-
-        if let Some(h) = self.bitmap_font_id(key) {
-            self.read_bitmap_font_id(h)
-        } else {
-            Err(Error::from(ErrorKind::InvalidInput))
-        }
-    }
-
-    fn read_bitmap(&mut self, key: impl AsRef<str>) -> Result<Bitmap, Error> {
-        trace!("Reading bitmap {}", key.as_ref());
-
-        if let Some(h) = self.bitmap_id(key) {
-            self.read_bitmap_id(h)
-        } else {
-            Err(Error::from(ErrorKind::InvalidInput))
-        }
-    }
-
-    fn read_blob(&mut self, key: impl AsRef<str>) -> Result<Vec<u8>, Error> {
-        trace!("Reading blob {}", key.as_ref());
-
-        if let Some(h) = self.blob_id(key) {
-            self.read_blob_id(h)
-        } else {
-            Err(Error::from(ErrorKind::InvalidInput))
-        }
-    }
-
-    fn stream_blob(&self, key: impl AsRef<str>) -> Result<BlobStream, Error> {
-        trace!("Streaming blob {}", key.as_ref());
-
-        if let Some(h) = self.blob_id(key) {
-            self.stream_blob_id(h)
-        } else {
-            Err(Error::from(ErrorKind::InvalidInput))
-        }
-    }
-
-    fn read_mesh(&mut self, key: impl AsRef<str>) -> Result<Mesh, Error> {
-        trace!("Reading mesh {}", key.as_ref());
-
-        if let Some(h) = self.mesh_id(key) {
-            self.read_mesh_id(h)
-        } else {
-            Err(Error::from(ErrorKind::InvalidInput))
-        }
-    }
-
-    fn read_scene(&mut self, key: impl AsRef<str>) -> Result<Scene, Error> {
-        trace!("Reading scene {}", key.as_ref());
-
-        if let Some(h) = self.scene_id(key) {
-            self.read_scene_id(h)
-        } else {
-            Err(Error::from(ErrorKind::InvalidInput))
-        }
-    }
+    fn read_scene(&mut self, key: impl Into<SceneKey>) -> Result<Scene, Error>;
 }
 
 /// Main serialization container for the `.pak` file format.
@@ -447,37 +503,49 @@ impl PakBuf {
         self.data.anims.len()
     }
 
+    /// All stored animations in archive order, including unnamed animations.
+    pub fn animation_keys(&self) -> impl Iterator<Item = AnimationKey> {
+        self.data.anims.keys()
+    }
+
     pub fn bitmap_count(&self) -> usize {
         self.data.bitmaps.len()
+    }
+
+    /// All stored bitmaps in archive order, including inline bitmaps.
+    pub fn bitmap_keys(&self) -> impl Iterator<Item = BitmapKey> {
+        self.data.bitmaps.keys()
     }
 
     pub fn opacity_micromap_count(&self) -> usize {
         self.data.opacity_micromaps.len()
     }
 
+    /// All stored payload keys in archive order, independent of composite lookups.
+    pub fn opacity_micromap_keys(&self) -> impl Iterator<Item = OpacityMicromapPayloadKey> {
+        self.data.opacity_micromaps.keys()
+    }
+
     pub fn opacity_micromap_infos(&self) -> &[OpacityMicromapInfo] {
         &self.data.opacity_micromap_infos
     }
 
-    pub fn opacity_micromap_id(&self, key: OpacityMicromapKey) -> Option<OpacityMicromapId> {
+    pub fn opacity_micromap(
+        &self,
+        composite: OpacityMicromapKey,
+    ) -> Option<OpacityMicromapPayloadKey> {
         self.data
             .opacity_micromap_infos
-            .binary_search_by_key(&key, |info| info.key)
+            .binary_search_by_key(&composite, |info| info.key)
             .ok()
             .map(|index| self.data.opacity_micromap_infos[index].payload)
     }
 
-    pub fn read_opacity_micromap_id(
+    pub fn read_opacity_micromap(
         &mut self,
-        id: impl Into<OpacityMicromapId>,
+        payload_key: impl Into<OpacityMicromapPayloadKey>,
     ) -> Result<OpacityMicromap, Error> {
-        let id = id.into();
-        let range = self
-            .data
-            .opacity_micromaps
-            .get(id.0)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
-            .data_range()?;
+        let range = self.data.opacity_micromaps.data_range(payload_key.into())?;
         let payload: OpacityMicromap = self.deserialize(&range)?;
         payload
             .validate()
@@ -486,17 +554,8 @@ impl PakBuf {
         Ok(payload)
     }
 
-    pub fn read_opacity_micromap(
-        &mut self,
-        key: OpacityMicromapKey,
-    ) -> Result<Option<OpacityMicromap>, Error> {
-        self.opacity_micromap_id(key)
-            .map(|id| self.read_opacity_micromap_id(id))
-            .transpose()
-    }
-
-    fn animation_data(&self, id: AnimationId) -> Result<AnimationData, Error> {
-        let entry = self.data.anims.get(id.0).ok_or(ErrorKind::InvalidInput)?;
+    fn animation_data(&self, key: AnimationKey) -> Result<AnimationData, Error> {
+        let entry = self.data.anims.get(key).ok_or(ErrorKind::InvalidInput)?;
         if let AnimationData::Compressed(range) = entry
             && range.compression.is_some()
         {
@@ -507,46 +566,32 @@ impl PakBuf {
 
     /// Reads a compressed animation or returns `None` without loading uncompressed
     /// channels. The returned clip is independent of the archive.
-    pub fn read_compressed_animation_id(
+    pub fn read_compressed_animation(
         &mut self,
-        id: impl Into<AnimationId>,
+        key: impl Into<AnimationKey>,
     ) -> Result<Option<CompressedAnimation>, Error> {
-        let AnimationData::Compressed(range) = self.animation_data(id.into())? else {
+        let AnimationData::Compressed(range) = self.animation_data(key.into())? else {
             return Ok(None);
         };
         self.deserialize(&range).map(Some)
     }
 
-    /// Like `read_compressed_animation_id`, looking up the animation by key.
-    pub fn read_compressed_animation(
-        &mut self,
-        key: impl AsRef<str>,
-    ) -> Result<Option<CompressedAnimation>, Error> {
-        let id = self.animation_id(key).ok_or(ErrorKind::InvalidInput)?;
-        self.read_compressed_animation_id(id)
-    }
-
     /// Returns header-resident bitmap information without reading either payload variant.
-    pub fn bitmap_info_id(&self, id: impl Into<BitmapId>) -> Option<BitmapInfo> {
-        self.data.bitmaps.get(id.into().0).map(|bitmap| bitmap.info)
-    }
-
-    /// Returns header-resident bitmap information for a key without reading payload data.
-    pub fn bitmap_info(&self, key: impl AsRef<str>) -> Option<BitmapInfo> {
-        self.bitmap_id(key).and_then(|id| self.bitmap_info_id(id))
+    pub fn bitmap_info(&self, key: impl Into<BitmapKey>) -> Option<BitmapInfo> {
+        self.data.bitmaps.get(key.into()).map(|bitmap| bitmap.info)
     }
 
     /// Reads only the optional block-compressed payload for a bitmap.
-    pub fn read_compressed_bitmap_id(
+    pub fn read_compressed_bitmap(
         &mut self,
-        id: impl Into<BitmapId>,
+        key: impl Into<BitmapKey>,
     ) -> Result<Option<CompressedBitmap>, Error> {
-        let id = id.into();
+        let key = key.into();
         let (info, range) = {
             let bitmap = self
                 .data
                 .bitmaps
-                .get(id.0)
+                .get(key)
                 .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
             let Some(compressed) = &bitmap.compressed else {
                 return if bitmap.info.has_compressed() {
@@ -558,7 +603,7 @@ impl PakBuf {
             (bitmap.info, compressed.data_range()?)
         };
 
-        trace!("Deserializing compressed bitmap {}", id.0);
+        trace!("deserializing compressed bitmap {key}");
         let compressed: CompressedBitmap = self.deserialize(&range)?;
         if info.compression() != Some(compressed.format())
             || compressed
@@ -571,23 +616,22 @@ impl PakBuf {
         Ok(Some(compressed))
     }
 
-    /// Reads only the optional block-compressed payload for a bitmap key.
-    pub fn read_compressed_bitmap(
-        &mut self,
-        key: impl AsRef<str>,
-    ) -> Result<Option<CompressedBitmap>, Error> {
-        let id = self
-            .bitmap_id(key)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
-        self.read_compressed_bitmap_id(id)
-    }
-
     pub fn bitmap_font_count(&self) -> usize {
         self.data.bitmap_fonts.len()
     }
 
+    /// All stored bitmap fonts in archive order, including unnamed fonts.
+    pub fn bitmap_font_keys(&self) -> impl Iterator<Item = BitmapFontKey> {
+        self.data.bitmap_fonts.keys()
+    }
+
     pub fn blob_count(&self) -> usize {
         self.data.blobs.len()
+    }
+
+    /// All stored blobs in archive order, including inline blobs.
+    pub fn blob_keys(&self) -> impl Iterator<Item = BlobKey> {
+        self.data.blobs.keys()
     }
 
     fn deserialize<T>(&mut self, range: &DataRange) -> Result<T, Error>
@@ -695,20 +739,15 @@ impl PakBuf {
         where
             T: DeserializeOwned,
         {
-            bincode::serde::decode_from_std_read(stream, bincode::config::legacy()).map_err(|_| {
-                warn!("{}", msg);
-                Error::from(ErrorKind::InvalidData)
-            })
+            bincode::serde::decode_from_std_read(stream, bincode::config::legacy())
+                .map_err(|err| Error::new(ErrorKind::InvalidData, format!("{msg}: {err}")))
         }
 
         let magic_bytes: [u8; 20] = decode(&mut stream, "Unable to read magic bytes")?;
-        if !matches!(
-            &magic_bytes,
-            b"ATTACKGOAT-PAK-V1.11" | b"ATTACKGOAT-PAK-V1.12"
-        ) {
+        if &magic_bytes != b"ATTACKGOAT-PAK-V1.13" {
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                "incompatible pak format; expected V1.11 or V1.12, rebake the archive",
+                "incompatible pak format; expected V1.13, rebake the archive",
             ));
         }
 
@@ -744,29 +783,41 @@ impl PakBuf {
             decode(&mut header, "Unable to read header")?
         };
 
-        if &magic_bytes == b"ATTACKGOAT-PAK-V1.11"
-            && data
-                .anims
-                .iter()
-                .any(|a| matches!(a, AnimationData::Compressed(_)))
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "compressed animations require V1.12",
-            ));
-        }
         Self::validate_header(&data)?;
 
         trace!(
-            "Read header: {} bytes ({} keys)",
+            "read header: {} bytes ({} aliases)",
             header_len,
-            data.ids.len()
+            data.aliases.len()
         );
 
         Ok((data, Box::new(stream), payload_start, skip))
     }
 
     fn validate_header(data: &Data) -> Result<(), Error> {
+        for (name, &key) in &data.aliases {
+            if name.is_empty() || !key.exists_in(data) {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid pak alias {name:?} for {key:?}"),
+                ));
+            }
+        }
+
+        for material in data.materials.values() {
+            for key in [
+                Some(material.color),
+                material.emissive,
+                material.normal,
+                material.params,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                data.bitmaps.require(key, "material bitmap")?;
+            }
+        }
+
         if data
             .opacity_micromap_infos
             .windows(2)
@@ -779,18 +830,19 @@ impl PakBuf {
         }
 
         for info in &data.opacity_micromap_infos {
+            data.meshes
+                .require(info.key.mesh, "opacity micromap mesh")?;
+            data.opacity_micromaps
+                .require(info.payload, "opacity micromap payload")?;
             let material = data
                 .materials
-                .get(info.key.material.0)
-                .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+                .require(info.key.material, "opacity micromap material")?;
             let bitmap = data
                 .bitmaps
-                .get(material.color.0)
-                .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
-            if info.key.mesh.0 >= data.meshes.len()
-                || info.payload.0 >= data.opacity_micromaps.len()
-                || info.key.source_mip >= bitmap.info.mip_levels()
+                .require(material.color, "opacity micromap bitmap")?;
+            if info.key.source_mip >= bitmap.info.mip_levels()
                 || bitmap.info.compression() != Some(BitmapCompression::Bc3)
+                || bitmap.compressed.is_none()
             {
                 return Err(Error::from(ErrorKind::InvalidData));
             }
@@ -819,8 +871,17 @@ impl PakBuf {
         })
     }
 
+    /// Named aliases and their typed keys, sorted by name. Several names may share a key.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, AssetKey)> {
+        self.data
+            .aliases
+            .iter()
+            .map(|(name, &key)| (name.as_str(), key))
+    }
+
+    /// Names in the alias table. Use the per-kind key iterators to include inline assets.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.data.ids.keys().map(|key| key.as_str())
+        self.data.aliases.keys().map(String::as_str)
     }
 
     pub fn validate_hash(&self) -> Result<bool, Error> {
@@ -851,8 +912,18 @@ impl PakBuf {
         self.data.meshes.len()
     }
 
+    /// All stored meshes in archive order, including inline meshes.
+    pub fn mesh_keys(&self) -> impl Iterator<Item = MeshKey> {
+        self.data.meshes.keys()
+    }
+
     pub fn material_count(&self) -> usize {
         self.data.materials.len()
+    }
+
+    /// All stored materials in archive order, including inline materials.
+    pub fn material_keys(&self) -> impl Iterator<Item = MaterialKey> {
+        self.data.materials.keys()
     }
 
     /// Opens the given path and decodes a `Pak`.
@@ -936,63 +1007,48 @@ impl PakBuf {
     pub fn scene_count(&self) -> usize {
         self.data.scenes.len()
     }
+
+    /// All stored scenes in archive order, including unnamed scenes.
+    pub fn scene_keys(&self) -> impl Iterator<Item = SceneKey> {
+        self.data.scenes.keys()
+    }
 }
 
 impl Pak for PakBuf {
-    /// Gets the pak-unique `AnimationId` corresponding to the given key, if one exists.
-    fn animation_id(&self, key: impl AsRef<str>) -> Option<AnimationId> {
-        self.data
-            .ids
-            .get(key.as_ref())
-            .and_then(|id| id.as_animation())
+    fn animation(&self, name: impl AsRef<str>) -> Option<AnimationKey> {
+        self.data.aliases.get(name.as_ref())?.as_animation()
     }
 
-    /// Gets the pak-unique `BitmapFontId` corresponding to the given key, if one exists.
-    fn bitmap_font_id(&self, key: impl AsRef<str>) -> Option<BitmapFontId> {
-        self.data
-            .ids
-            .get(key.as_ref())
-            .and_then(|id| id.as_bitmap_font())
+    fn bitmap_font(&self, name: impl AsRef<str>) -> Option<BitmapFontKey> {
+        self.data.aliases.get(name.as_ref())?.as_bitmap_font()
     }
 
-    /// Gets the pak-unique `BitmapId` corresponding to the given key, if one exists.
-    fn bitmap_id(&self, key: impl AsRef<str>) -> Option<BitmapId> {
-        self.data
-            .ids
-            .get(key.as_ref())
-            .and_then(|id| id.as_bitmap())
+    fn bitmap(&self, name: impl AsRef<str>) -> Option<BitmapKey> {
+        self.data.aliases.get(name.as_ref())?.as_bitmap()
     }
 
-    /// Gets the pak-unique `BlobId` corresponding to the given key, if one exists.
-    fn blob_id(&self, key: impl AsRef<str>) -> Option<BlobId> {
-        self.data.ids.get(key.as_ref()).and_then(|id| id.as_blob())
+    fn blob(&self, name: impl AsRef<str>) -> Option<BlobKey> {
+        self.data.aliases.get(name.as_ref())?.as_blob()
     }
 
-    /// Gets the pak-unique `MaterialId` corresponding to the given key, if one exists.
-    fn material_id(&self, key: impl AsRef<str>) -> Option<MaterialId> {
-        self.data
-            .ids
-            .get(key.as_ref())
-            .and_then(|id| id.as_material())
+    fn material(&self, name: impl AsRef<str>) -> Option<MaterialKey> {
+        self.data.aliases.get(name.as_ref())?.as_material()
     }
 
-    /// Gets the pak-unique `MeshId` corresponding to the given key, if one exists.
-    fn mesh_id(&self, key: impl AsRef<str>) -> Option<MeshId> {
-        self.data.ids.get(key.as_ref()).and_then(|id| id.as_mesh())
+    fn mesh(&self, name: impl AsRef<str>) -> Option<MeshKey> {
+        self.data.aliases.get(name.as_ref())?.as_mesh()
     }
 
-    /// Gets the pak-unique `SceneId` corresponding to the given key, if one exists.
-    fn scene_id(&self, key: impl AsRef<str>) -> Option<SceneId> {
-        self.data.ids.get(key.as_ref()).and_then(|id| id.as_scene())
+    fn scene(&self, name: impl AsRef<str>) -> Option<SceneKey> {
+        self.data.aliases.get(name.as_ref())?.as_scene()
     }
 
-    /// Gets the corresponding animation for the given ID.
-    fn read_animation_id(&mut self, id: impl Into<AnimationId>) -> Result<Animation, Error> {
-        let id = id.into();
+    fn read_animation(&mut self, key: impl Into<AnimationKey>) -> Result<Animation, Error> {
+        let key = key.into();
 
-        trace!("Deserializing animation {}", id.0);
+        trace!("deserializing animation {key}");
 
-        match self.animation_data(id)? {
+        match self.animation_data(key)? {
             AnimationData::Channels(range) => self.deserialize(&range),
             AnimationData::Compressed(range) => self
                 .deserialize::<CompressedAnimation>(&range)?
@@ -1000,33 +1056,22 @@ impl Pak for PakBuf {
         }
     }
 
-    /// Reads the corresponding bitmap for the given ID.
-    fn read_bitmap_font_id(&mut self, id: impl Into<BitmapFontId>) -> Result<BitmapFont, Error> {
-        let id = id.into();
+    fn read_bitmap_font(&mut self, key: impl Into<BitmapFontKey>) -> Result<BitmapFont, Error> {
+        let key = key.into();
 
-        trace!("Deserializing bitmap font {}", id.0);
+        trace!("deserializing bitmap font {key}");
 
-        let range = self
-            .data
-            .bitmap_fonts
-            .get(id.0)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
-            .data_range()?;
+        let range = self.data.bitmap_fonts.data_range(key)?;
         self.deserialize(&range)
     }
 
-    /// Reads the corresponding bitmap for the given ID.
-    fn read_bitmap_id(&mut self, id: impl Into<BitmapId>) -> Result<Bitmap, Error> {
-        let id = id.into();
+    fn read_bitmap(&mut self, key: impl Into<BitmapKey>) -> Result<Bitmap, Error> {
+        let key = key.into();
 
-        trace!("Deserializing bitmap {}", id.0);
+        trace!("deserializing bitmap {key}");
 
         let (info, range) = {
-            let bitmap = self
-                .data
-                .bitmaps
-                .get(id.0)
-                .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+            let bitmap = self.data.bitmaps.get(key).ok_or(ErrorKind::InvalidInput)?;
             (bitmap.info, bitmap.raw.data_range()?)
         };
         let bitmap = self.deserialize(&range)?;
@@ -1037,29 +1082,17 @@ impl Pak for PakBuf {
         }
     }
 
-    /// Gets the corresponding blob for the given ID.
-    fn read_blob_id(&mut self, id: impl Into<BlobId>) -> Result<Vec<u8>, Error> {
-        let id = id.into();
+    fn read_blob(&mut self, key: impl Into<BlobKey>) -> Result<Vec<u8>, Error> {
+        let key = key.into();
 
-        trace!("Deserializing blob {}", id.0);
+        trace!("deserializing blob {key}");
 
-        let range = self
-            .data
-            .blobs
-            .get(id.0)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
-            .data_range()?;
+        let range = self.data.blobs.data_range(key)?;
         self.deserialize(&range)
     }
 
-    fn stream_blob_id(&self, id: impl Into<BlobId>) -> Result<BlobStream, Error> {
-        let id = id.into();
-        let range = self
-            .data
-            .blobs
-            .get(id.0)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
-            .data_range()?;
+    fn stream_blob(&self, key: impl Into<BlobKey>) -> Result<BlobStream, Error> {
+        let range = self.data.blobs.data_range(key.into())?;
         if range.compression.is_some() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -1114,41 +1147,42 @@ impl Pak for PakBuf {
         })
     }
 
-    /// Gets the material for the given ID.
-    fn read_material_id(&self, id: impl Into<MaterialId>) -> Option<MaterialInfo> {
-        let id = id.into();
-
-        self.data.materials.get(id.0).cloned()
+    fn read_material(&self, key: impl Into<MaterialKey>) -> Option<MaterialInfo> {
+        self.data.materials.get(key.into()).cloned()
     }
 
-    /// Gets the corresponding mesh for the given ID.
-    fn read_mesh_id(&mut self, id: impl Into<MeshId>) -> Result<Mesh, Error> {
-        let id = id.into();
+    fn read_mesh(&mut self, key: impl Into<MeshKey>) -> Result<Mesh, Error> {
+        let key = key.into();
 
-        trace!("Deserializing mesh {}", id.0);
+        trace!("deserializing mesh {key}");
 
-        let range = self
-            .data
-            .meshes
-            .get(id.0)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
-            .data_range()?;
-        self.deserialize(&range)
+        let range = self.data.meshes.data_range(key)?;
+        let mesh: Mesh = self.deserialize(&range)?;
+        if let Some(blob) = mesh.blob() {
+            self.data.blobs.require(blob, "mesh blob")?;
+        }
+
+        Ok(mesh)
     }
 
-    /// Gets the corresponding animation for the given ID.
-    fn read_scene_id(&mut self, id: impl Into<SceneId>) -> Result<Scene, Error> {
-        let id = id.into();
+    fn read_scene(&mut self, key: impl Into<SceneKey>) -> Result<Scene, Error> {
+        let key = key.into();
 
-        trace!("Deserializing scene {}", id.0);
+        trace!("deserializing scene {key}");
 
-        let range = self
-            .data
-            .scenes
-            .get(id.0)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
-            .data_range()?;
-        self.deserialize(&range)
+        let range = self.data.scenes.data_range(key)?;
+        let scene: Scene = self.deserialize(&range)?;
+        for reference in scene.refs() {
+            if let Some(mesh) = reference.mesh() {
+                self.data.meshes.require(mesh, "scene mesh")?;
+            }
+
+            for &material in reference.materials() {
+                self.data.materials.require(material, "scene material")?;
+            }
+        }
+
+        Ok(scene)
     }
 }
 
@@ -1254,16 +1288,87 @@ impl Stream for Cursor<&'static [u8]> {
 mod test {
     use super::*;
 
+    const BITMAP: BitmapKey = BitmapKey::from_hash(0x0123_4567_89ab_cdef);
+    const BLOB: BlobKey = BlobKey::from_hash(0xabcd_ef01_2345_6789);
+    const MATERIAL: MaterialKey = MaterialKey::from_hash(0xfedc_ba98_7654_3210);
+    const MESH: MeshKey = MeshKey::from_hash(0x1234_5678_9abc_def0);
+    const MICROMAP: OpacityMicromapPayloadKey = OpacityMicromapPayloadKey::from_hash(0xedde);
+    const SCENE: SceneKey = SceneKey::from_hash(0xfeed_cafe_f00d_abcd);
+
+    impl Stream for Cursor<Vec<u8>> {
+        fn open(&self) -> Result<Box<dyn Stream>, Error> {
+            Ok(Box::new(Cursor::new(self.get_ref().clone())))
+        }
+    }
+
+    fn root_prefix() -> Vec<u8> {
+        bincode::serde::encode_to_vec(
+            (*b"ATTACKGOAT-PAK-V1.13", 0u64, None::<Compression>),
+            bincode::config::legacy(),
+        )
+        .unwrap()
+    }
+
+    fn store<T: Serialize>(bytes: &mut Vec<u8>, value: &T) -> DataRef<T> {
+        let start = bytes.len() as u64;
+        bincode::serde::encode_into_std_write(value, bytes, bincode::config::legacy()).unwrap();
+        data_ref(start..bytes.len() as u64, None)
+    }
+
+    fn root_stream(mut bytes: Vec<u8>, data: &Data) -> Cursor<Vec<u8>> {
+        let offset = bytes.len() as u64;
+        bytes[20..28].copy_from_slice(&offset.to_le_bytes());
+        bincode::serde::encode_into_std_write(data, &mut bytes, bincode::config::legacy()).unwrap();
+        let hash = update_hash(FNV_OFFSET, &bytes);
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        Cursor::new(bytes)
+    }
+
+    fn store_material(bytes: &mut Vec<u8>, data: &mut Data) {
+        use bitmap::{BitmapColor, BitmapFormat, CompressedMip};
+
+        let compressed = CompressedBitmap::new(
+            BitmapCompression::Bc3,
+            vec![CompressedMip::new(1, 1, vec![0; 16])],
+        );
+        let bitmap = Bitmap::new(BitmapColor::Srgb, BitmapFormat::Rgba, 1, 1, [0; 4])
+            .with_compressed(compressed.clone());
+        data.bitmaps
+            .insert(
+                BITMAP,
+                BitmapData {
+                    info: BitmapInfo::new(&bitmap),
+                    raw: store(bytes, &bitmap),
+                    compressed: Some(store(bytes, &compressed)),
+                },
+            )
+            .unwrap();
+        data.materials
+            .insert(
+                MATERIAL,
+                MaterialInfo {
+                    alpha_test: true,
+                    color: BITMAP,
+                    emissive: None,
+                    normal: None,
+                    params: None,
+                    params_used: MaterialParameterFlags::empty(),
+                    data: Default::default(),
+                },
+            )
+            .unwrap();
+    }
+
     fn opacity_micromap_info(recipe: u8) -> OpacityMicromapInfo {
         OpacityMicromapInfo {
             key: OpacityMicromapKey {
-                mesh: MeshId(0),
+                mesh: MESH,
                 primitive: 0,
-                material: MaterialId(0),
+                material: MATERIAL,
                 source_mip: 0,
                 recipe: opacity_micromap::OpacityMicromapRecipe([recipe; 32]),
             },
-            payload: OpacityMicromapId(0),
+            payload: MICROMAP,
         }
     }
 
@@ -1289,89 +1394,257 @@ mod test {
     }
 
     #[test]
-    fn invalid_read_ids_return_invalid_input() {
+    fn invalid_read_keys_return_invalid_input() {
+        let mut pak = empty_pak();
+        let animation = AnimationKey::from_hash(1);
+        for err in [
+            pak.read_animation(animation).unwrap_err(),
+            pak.read_compressed_animation(animation)
+                .err()
+                .expect("unknown animation key should fail"),
+            pak.read_bitmap_font(BitmapFontKey::from_hash(2))
+                .unwrap_err(),
+            pak.read_bitmap(BITMAP).unwrap_err(),
+            pak.read_compressed_bitmap(BITMAP).unwrap_err(),
+            pak.read_blob(BLOB).unwrap_err(),
+            pak.stream_blob(BLOB).unwrap_err(),
+            pak.read_mesh(MESH).unwrap_err(),
+            pak.read_opacity_micromap(MICROMAP).unwrap_err(),
+            pak.read_scene(SCENE).unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        assert_eq!(pak.bitmap_info(BITMAP), None);
+        assert_eq!(pak.read_material(MATERIAL), None);
+    }
+
+    #[test]
+    fn root_requires_v1_13_even_for_empty_archives() {
+        for magic in [b"ATTACKGOAT-PAK-V1.11", b"ATTACKGOAT-PAK-V1.12"] {
+            let mut bytes = root_prefix();
+            bytes[..20].copy_from_slice(magic);
+            let err = PakBuf::from_stream(root_stream(bytes, &Data::default())).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(err.to_string().contains("V1.13"));
+        }
+    }
+
+    #[test]
+    fn archive_order_includes_inline_assets_and_names_share_typed_keys() {
+        let inline = BlobKey::from_hash(0x2345_6789);
+        let mut bytes = root_prefix();
+        let mut data = Data::default();
+        data.blobs
+            .insert(BLOB, store(&mut bytes, &vec![1]))
+            .unwrap();
+        data.blobs
+            .insert(inline, store(&mut bytes, &vec![2]))
+            .unwrap();
+        data.aliases.insert("z".into(), BLOB.into());
+        data.aliases.insert("a".into(), BLOB.into());
+
+        let mut pak = PakBuf::from_stream(root_stream(bytes, &data)).unwrap();
+        assert!(pak.validate_hash().unwrap());
+        assert_eq!(pak.blob_keys().collect::<Vec<_>>(), [BLOB, inline]);
+        assert_eq!(pak.keys().collect::<Vec<_>>(), ["a", "z"]);
         assert_eq!(
-            empty_pak()
-                .read_animation_id(AnimationId(0))
-                .expect_err("invalid animation id should error")
-                .kind(),
-            ErrorKind::InvalidInput,
+            pak.entries().collect::<Vec<_>>(),
+            [("a", AssetKey::Blob(BLOB)), ("z", AssetKey::Blob(BLOB))]
         );
+        assert_eq!(pak.blob("a").unwrap().hash_value(), 0xabcd_ef01_2345_6789);
+        assert_eq!(pak.mesh("a"), None);
+        assert_eq!(pak.read_blob(pak.blob("z").unwrap()).unwrap(), [1]);
+        assert_eq!(pak.read_blob(inline).unwrap(), [2]);
+        assert_eq!(inline.to_string(), "0000000023456789");
+    }
+
+    #[test]
+    fn tables_store_only_ordered_rows_and_reject_duplicate_keys() {
+        let mut table = Table::default();
+        table.insert(BLOB, 7u8).unwrap();
+        table.insert(BlobKey::from_hash(0), 2).unwrap();
+        assert!(table.insert(BLOB, 9).is_err());
+        assert_eq!(table.get(BLOB), Some(&7));
+        for value in table.values_mut() {
+            *value += 1;
+        }
+        let config = bincode::config::legacy();
+        let expected = vec![(BLOB.hash_value(), 8u8), (0, 3)];
         assert_eq!(
-            empty_pak()
-                .read_bitmap_font_id(BitmapFontId(0))
-                .expect_err("invalid bitmap font id should error")
-                .kind(),
-            ErrorKind::InvalidInput,
+            bincode::serde::encode_to_vec(&table, config).unwrap(),
+            bincode::serde::encode_to_vec(expected, config).unwrap()
         );
-        assert_eq!(
-            empty_pak()
-                .read_bitmap_id(BitmapId(0))
-                .expect_err("invalid bitmap id should error")
-                .kind(),
-            ErrorKind::InvalidInput,
-        );
-        assert_eq!(
-            empty_pak()
-                .read_compressed_bitmap_id(BitmapId(0))
-                .expect_err("invalid compressed bitmap id should error")
-                .kind(),
-            ErrorKind::InvalidInput,
-        );
-        assert_eq!(
-            empty_pak()
-                .read_blob_id(BlobId(0))
-                .expect_err("invalid blob id should error")
-                .kind(),
-            ErrorKind::InvalidInput,
-        );
-        assert_eq!(
-            empty_pak()
-                .read_mesh_id(MeshId(0))
-                .expect_err("invalid mesh id should error")
-                .kind(),
-            ErrorKind::InvalidInput,
-        );
-        assert_eq!(
-            empty_pak()
-                .read_opacity_micromap_id(OpacityMicromapId(0))
-                .expect_err("invalid opacity micromap id should error")
-                .kind(),
-            ErrorKind::InvalidInput,
-        );
-        assert_eq!(
-            empty_pak()
-                .read_scene_id(SceneId(0))
-                .expect_err("invalid scene id should error")
-                .kind(),
-            ErrorKind::InvalidInput,
+
+        let duplicate = vec![(BLOB, 7u8), (BLOB, 9)];
+        let bytes = bincode::serde::encode_to_vec(duplicate, config).unwrap();
+        assert!(
+            bincode::serde::decode_from_slice::<Table<BlobKey, u8>, _>(&bytes, config).is_err()
         );
     }
 
     #[test]
-    fn opacity_micromap_header_keys_must_be_sorted_and_valid() {
+    fn header_rejects_duplicate_empty_and_dangling_aliases() {
+        let mut bytes = root_prefix();
         let mut data = Data::default();
-        data.opacity_micromap_infos = vec![opacity_micromap_info(1), opacity_micromap_info(0)];
+        data.blobs
+            .insert(BLOB, store(&mut bytes, &vec![1]))
+            .unwrap();
+        data.aliases.insert("first".into(), BLOB.into());
+        data.aliases.insert("other".into(), BLOB.into());
+        let mut stream = root_stream(bytes.clone(), &data);
+        let pos = stream
+            .get_ref()
+            .windows(5)
+            .position(|name| name == b"other")
+            .unwrap();
+        stream.get_mut()[pos..pos + 5].copy_from_slice(b"first");
         assert_eq!(
-            PakBuf::validate_header(&data).unwrap_err().kind(),
+            PakBuf::from_stream(stream).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
 
-        data.opacity_micromap_infos = vec![opacity_micromap_info(0)];
+        for (name, target) in [
+            ("", AssetKey::Blob(BLOB)),
+            ("absent", AssetKey::Blob(BlobKey::from_hash(0))),
+            (
+                "wrong kind",
+                AssetKey::Mesh(MeshKey::from_hash(BLOB.hash_value())),
+            ),
+        ] {
+            data.aliases = BTreeMap::from([(name.into(), target)]);
+            let err = PakBuf::from_stream(root_stream(bytes.clone(), &data)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn header_checks_every_material_bitmap_even_for_inline_materials() {
+        let mut bytes = root_prefix();
+        let mut data = Data::default();
+        store_material(&mut bytes, &mut data);
+        let pak = PakBuf::from_stream(root_stream(bytes.clone(), &data)).unwrap();
+        assert_eq!(pak.material_keys().collect::<Vec<_>>(), [MATERIAL]);
+        assert_eq!(pak.read_material(MATERIAL).unwrap().color, BITMAP);
+        assert_eq!(pak.bitmap_keys().collect::<Vec<_>>(), [BITMAP]);
+
+        const MISSING: BitmapKey = BitmapKey::from_hash(0);
+        for mutate in [
+            (|m: &mut MaterialInfo| m.color = MISSING) as fn(&mut MaterialInfo),
+            |m| m.emissive = Some(MISSING),
+            |m| m.normal = Some(MISSING),
+            |m| m.params = Some(MISSING),
+        ] {
+            let mut invalid = data.clone();
+            mutate(invalid.materials.get_mut(MATERIAL).unwrap());
+            let err = PakBuf::from_stream(root_stream(bytes.clone(), &invalid)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn scene_and_mesh_check_references_only_when_read() {
+        let mut bytes = root_prefix();
+        let mut data = Data::default();
+        let scene = Scene::new(
+            [],
+            [scene::ReferenceData {
+                mesh: Some(MESH),
+                materials: vec![MATERIAL],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        data.scenes
+            .insert(SCENE, store(&mut bytes, &scene))
+            .unwrap();
+        let mut pak = PakBuf::from_stream(root_stream(bytes.clone(), &data)).unwrap();
         assert_eq!(
-            PakBuf::validate_header(&data).unwrap_err().kind(),
+            pak.read_scene(SCENE).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+
+        let mut mesh = Mesh::new(vec![], None).unwrap();
+        mesh.set_blob(BLOB);
+        data.meshes.insert(MESH, store(&mut bytes, &mesh)).unwrap();
+        let mut pak = PakBuf::from_stream(root_stream(bytes.clone(), &data)).unwrap();
+        assert_eq!(
+            pak.read_scene(SCENE).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        store_material(&mut bytes, &mut data);
+        let mut pak = PakBuf::from_stream(root_stream(bytes.clone(), &data)).unwrap();
+        let scene = pak.read_scene(SCENE).unwrap();
+        let reference = scene.refs().next().unwrap();
+        assert_eq!(reference.mesh(), Some(MESH));
+        assert_eq!(reference.materials(), &[MATERIAL]);
+        assert_eq!(
+            pak.read_mesh(MESH).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        data.blobs
+            .insert(BLOB, store(&mut bytes, &vec![1]))
+            .unwrap();
+        let mut pak = PakBuf::from_stream(root_stream(bytes, &data)).unwrap();
+        assert_eq!(pak.read_mesh(MESH).unwrap().blob(), Some(BLOB));
+    }
+
+    #[test]
+    fn opacity_micromap_header_keys_must_be_sorted_and_valid() {
+        let mut bytes = root_prefix();
+        let mut data = Data::default();
+        store_material(&mut bytes, &mut data);
+        let primitive = mesh::Primitive::new(0, mesh::test::grid(2, false)).unwrap();
+        let mesh = Mesh::new(vec![primitive], None).unwrap();
+        data.meshes.insert(MESH, store(&mut bytes, &mesh)).unwrap();
+        let payload = OpacityMicromap::new([], [], [], [-1, -2], [], 2, 0).unwrap();
+        data.opacity_micromaps
+            .insert(MICROMAP, store(&mut bytes, &payload))
+            .unwrap();
+        let first = opacity_micromap_info(0);
+        let second = opacity_micromap_info(1);
+        data.opacity_micromap_infos = vec![first, second];
+        let mut pak = PakBuf::from_stream(root_stream(bytes, &data)).unwrap();
+        assert_eq!(pak.opacity_micromap_keys().collect::<Vec<_>>(), [MICROMAP]);
+        assert_eq!(pak.opacity_micromap(second.key), Some(MICROMAP));
+        let key = pak.opacity_micromap(first.key).unwrap();
+        assert_eq!(pak.read_opacity_micromap(key).unwrap(), payload);
+
+        for infos in [vec![second, first], vec![first, first]] {
+            data.opacity_micromap_infos = infos;
+            assert_eq!(
+                PakBuf::validate_header(&data).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        for mutate in [
+            (|info: &mut OpacityMicromapInfo| info.key.mesh = MeshKey::from_hash(0))
+                as fn(&mut OpacityMicromapInfo),
+            |info| info.key.material = MaterialKey::from_hash(0),
+            |info| info.payload = OpacityMicromapPayloadKey::from_hash(0),
+            |info| info.key.source_mip = 1,
+        ] {
+            data.opacity_micromap_infos = vec![first];
+            mutate(&mut data.opacity_micromap_infos[0]);
+            assert_eq!(
+                PakBuf::validate_header(&data).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]
     fn invalid_data_ref_range_returns_invalid_data() {
         let mut pak = empty_pak();
         let (start, end) = (10, 5);
-        pak.data.blobs.push(data_ref(start..end, None));
+        pak.data
+            .blobs
+            .insert(BLOB, data_ref(start..end, None))
+            .unwrap();
 
         assert_eq!(
-            pak.read_blob_id(BlobId(0))
+            pak.read_blob(BLOB)
                 .expect_err("invalid blob range should error")
                 .kind(),
             ErrorKind::InvalidData,
@@ -1380,24 +1653,18 @@ mod test {
 
     #[test]
     fn trailing_asset_bytes_return_invalid_data() {
-        let mut encoded = Vec::new();
-        bincode::serde::encode_into_std_write(
-            b"blob".to_vec(),
-            &mut encoded,
-            bincode::config::legacy(),
-        )
-        .unwrap();
+        let mut encoded = root_prefix();
+        let start = encoded.len() as u64;
+        store(&mut encoded, &b"blob".to_vec());
         encoded.extend_from_slice(b"junk");
-        let payload_len = encoded.len();
-        encoded.extend_from_slice(&[0; PAK_HASH_LEN]);
-        let encoded: &'static [u8] = Box::leak(encoded.into_boxed_slice());
-
-        let mut pak = empty_pak();
-        pak.data.blobs.push(data_ref(0..payload_len as u64, None));
-        pak.readers[0].stream = Box::new(Cursor::new(encoded));
+        let mut data = Data::default();
+        data.blobs
+            .insert(BLOB, data_ref(start..encoded.len() as u64, None))
+            .unwrap();
+        let mut pak = PakBuf::from_stream(root_stream(encoded, &data)).unwrap();
 
         assert_eq!(
-            pak.read_blob_id(BlobId(0))
+            pak.read_blob(BLOB)
                 .expect_err("trailing asset bytes should error")
                 .kind(),
             ErrorKind::InvalidData,
@@ -1417,29 +1684,29 @@ mod test {
         let source = Bitmap::new(BitmapColor::Srgb, BitmapFormat::Rgb, 1, 1, [1, 2, 3])
             .with_compressed(compressed.clone());
         let info = BitmapInfo::new(&source);
-        let raw = vec![0xff; 16];
-        let mut data = raw.clone();
-        bincode::serde::encode_into_std_write(&compressed, &mut data, bincode::config::legacy())
+        let mut bytes = root_prefix();
+        let start = bytes.len() as u64;
+        bytes.extend_from_slice(&[0xff; 16]);
+        let mut data = Data::default();
+        data.bitmaps
+            .insert(
+                BITMAP,
+                BitmapData {
+                    info,
+                    raw: data_ref(start..bytes.len() as u64, None),
+                    compressed: Some(store(&mut bytes, &compressed)),
+                },
+            )
             .unwrap();
-        let payload_len = data.len();
-        data.extend_from_slice(&[0; PAK_HASH_LEN]);
-        let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+        let mut pak = PakBuf::from_stream(root_stream(bytes, &data)).unwrap();
 
-        let mut pak = empty_pak();
-        pak.data.bitmaps.push(BitmapData {
-            info,
-            raw: data_ref(0..raw.len() as u64, None),
-            compressed: Some(data_ref(raw.len() as u64..payload_len as u64, None)),
-        });
-        pak.readers[0].stream = Box::new(Cursor::new(data));
-
-        assert_eq!(pak.bitmap_info_id(BitmapId(0)), Some(info));
+        assert_eq!(pak.bitmap_info(BITMAP), Some(info));
         assert_eq!(
-            pak.read_compressed_bitmap_id(BitmapId(0)).unwrap(),
+            pak.read_compressed_bitmap(BITMAP).unwrap(),
             Some(compressed)
         );
         assert_eq!(
-            pak.read_bitmap_id(BitmapId(0))
+            pak.read_bitmap(BITMAP)
                 .expect_err("raw sentinel should not deserialize")
                 .kind(),
             ErrorKind::InvalidData
@@ -1449,19 +1716,16 @@ mod test {
     #[test]
     fn stream_blob_reads_payload_without_bincode_prefix() {
         let payload = vec![1, 2, 3, 4];
-        let mut encoded = Vec::new();
-        bincode::serde::encode_into_std_write(&payload, &mut encoded, bincode::config::legacy())
+        let mut bytes = root_prefix();
+        let mut data = Data::default();
+        data.blobs
+            .insert(BLOB, store(&mut bytes, &payload))
             .unwrap();
-        let payload_len = encoded.len();
-        encoded.extend_from_slice(&[0; PAK_HASH_LEN]);
-        let stream_data: &'static [u8] = Box::leak(encoded.into_boxed_slice());
-        let mut pak = empty_pak();
-        pak.data.blobs.push(data_ref(0..payload_len as u64, None));
-        pak.readers[0].stream = Box::new(Cursor::new(stream_data));
+        let mut pak = PakBuf::from_stream(root_stream(bytes, &data)).unwrap();
 
-        assert_eq!(pak.read_blob_id(BlobId(0)).unwrap(), payload);
+        assert_eq!(pak.read_blob(BLOB).unwrap(), payload);
 
-        let mut stream = pak.stream_blob_id(BlobId(0)).unwrap();
+        let mut stream = pak.stream_blob(BLOB).unwrap();
         assert_eq!(stream.len(), 4);
         stream.seek(SeekFrom::Start(1)).unwrap();
         let mut bytes = Vec::new();
@@ -1471,23 +1735,8 @@ mod test {
 
     #[test]
     fn root_index_offset_cannot_precede_payload_prefix() {
-        let mut encoded = Vec::new();
-        bincode::serde::encode_into_std_write(
-            *b"ATTACKGOAT-PAK-V1.11",
-            &mut encoded,
-            bincode::config::legacy(),
-        )
-        .unwrap();
-        bincode::serde::encode_into_std_write(0_u64, &mut encoded, bincode::config::legacy())
-            .unwrap();
-        bincode::serde::encode_into_std_write(
-            Option::<Compression>::None,
-            &mut encoded,
-            bincode::config::legacy(),
-        )
-        .unwrap();
+        let mut encoded = root_prefix();
         encoded.extend_from_slice(&[0; PAK_HASH_LEN]);
-        let encoded: &'static [u8] = Box::leak(encoded.into_boxed_slice());
 
         assert_eq!(
             PakBuf::read_root(Cursor::new(encoded)).unwrap_err().kind(),
@@ -1534,22 +1783,17 @@ mod test {
             payload.extend_from_slice(&[1, 2]);
             payload
         }] {
-            let stored_len = payload.len() as u64;
-            let mut bytes = payload;
-            bytes.extend_from_slice(&[0; PAK_HASH_LEN]);
-            let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-            let mut pak = empty_pak();
-            pak.data.blobs.push(data_ref(0..stored_len, None));
-            pak.readers[0] = SegmentReader {
-                stream: Box::new(Cursor::new(bytes)),
-                range_base: 0,
-                payload_start: 0,
-                payload_end: stored_len,
-                expected_hash: None,
-            };
+            let mut bytes = root_prefix();
+            let start = bytes.len() as u64;
+            bytes.extend_from_slice(&payload);
+            let mut data = Data::default();
+            data.blobs
+                .insert(BLOB, data_ref(start..bytes.len() as u64, None))
+                .unwrap();
+            let pak = PakBuf::from_stream(root_stream(bytes, &data)).unwrap();
 
             assert_eq!(
-                pak.stream_blob_id(BlobId(0)).unwrap_err().kind(),
+                pak.stream_blob(BLOB).unwrap_err().kind(),
                 ErrorKind::InvalidData
             );
         }

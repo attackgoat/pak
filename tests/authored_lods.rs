@@ -234,12 +234,16 @@ fn check_round_trip(skinned: bool) {
     let path = root.join("test.pak");
     PakBuf::bake_with_dir_without_cargo_watches(root.join("pak.toml"), &path, root).unwrap();
     let mut pak = PakBuf::open(path).unwrap();
-    let reference = ["base", "lod1", "lod2"].map(|key| pak.read_mesh(key).unwrap());
-    let scene = pak.read_scene("scene").unwrap();
+    let reference =
+        ["base", "lod1", "lod2"].map(|key| pak.read_mesh(pak.mesh(key).unwrap()).unwrap());
+    let scene = pak.read_scene(pak.scene("scene").unwrap()).unwrap();
     let inline = pak
-        .read_mesh_id(scene.refs().next().unwrap().mesh().unwrap())
+        .read_mesh(scene.refs().next().unwrap().mesh().unwrap())
         .unwrap();
-    for mesh in [pak.read_mesh("authored").unwrap(), inline] {
+    for mesh in [
+        pak.read_mesh(pak.mesh("authored").unwrap()).unwrap(),
+        inline,
+    ] {
         assert_eq!(mesh.primitives().len(), 2);
         assert!(mesh.lod_groups().is_empty());
         assert_eq!(mesh.skin().is_some(), skinned);

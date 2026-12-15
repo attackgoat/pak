@@ -1,11 +1,16 @@
+#![cfg(feature = "bake")]
+
 use {
     glam::{EulerRot, Quat},
-    pak::{MaterialParameterFlags, Pak, PakBuf},
-    std::{io::Error, path::PathBuf, sync::LazyLock},
+    pak::{AssetKey, MaterialParameterFlags, Pak as _, PakBuf},
+    std::{
+        collections::BTreeSet,
+        fs,
+        io::{Error, Read as _},
+        path::{Path, PathBuf},
+        sync::LazyLock,
+    },
 };
-
-#[cfg(feature = "bake")]
-use std::{fs, io::Read};
 
 const EPSILON: f32 = 0.0001;
 
@@ -15,18 +20,13 @@ static TESTS_DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| CARGO_MANIFEST_DIR.j
 
 #[test]
 fn deserialize_scene_materials() -> Result<(), Error> {
-    let pak_dst = TESTS_DATA_DIR.join("scene/test.pak");
-
-    #[cfg(feature = "bake")]
-    {
-        let pak_src = TESTS_DATA_DIR.join("scene/pak.toml");
-        PakBuf::bake(&pak_src, &pak_dst).unwrap();
-        fs::remove_file(pak_dst.with_extension("mesh-lods.csv"))?;
-        fs::remove_file(pak_dst.with_extension("mesh-lod-diagnostics.csv"))?;
-    }
+    let directory = tempfile::tempdir()?;
+    let pak_dst = directory.path().join("test.pak");
+    PakBuf::bake(TESTS_DATA_DIR.join("scene/pak.toml"), &pak_dst).unwrap();
 
     let mut pak = PakBuf::open(&pak_dst)?;
-    let scene_01 = pak.read_scene("scene")?;
+    let key = pak.scene("scene").unwrap();
+    let scene_01 = pak.read_scene(key)?;
     let find_ref = |id| scene_01.refs().find(|r| r.id() == Some(id));
 
     {
@@ -41,7 +41,7 @@ fn deserialize_scene_materials() -> Result<(), Error> {
 
         assert_eq!(mesh_ref.materials().len(), 1);
 
-        let material = pak.read_material_id(mesh_ref.materials()[0]).unwrap();
+        let material = pak.read_material(mesh_ref.materials()[0]).unwrap();
         assert!(material.alpha_test);
         assert!(material.params.is_some());
         assert_eq!(
@@ -109,7 +109,6 @@ fn deserialize_scene_materials() -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(feature = "bake")]
 #[test]
 fn bake_with_generated_content_file() -> Result<(), Error> {
     let generated_dir =
@@ -132,16 +131,12 @@ fn bake_with_generated_content_file() -> Result<(), Error> {
     assert!(source_files.contains(&TESTS_DATA_DIR.join("scene/material_01.toml")));
 
     let mut pak = PakBuf::open(&pak_dst)?;
-    pak.read_scene("scene/scene")?;
+    pak.read_scene(pak.scene("scene/scene").unwrap())?;
 
     Ok(())
 }
 
-#[cfg(feature = "bake")]
-#[test]
-fn repeated_scene_dependencies_preserve_aliases_and_ids() -> Result<(), Error> {
-    let temp = tempfile::tempdir()?;
-    let dir = temp.path();
+fn bake_scene_dependencies(dir: &Path) -> anyhow::Result<PakBuf> {
     fs::copy(TESTS_DATA_DIR.join("scene/cube.glb"), dir.join("cube.glb"))?;
     let material = "[material]\ncolor = '#ffffff'\n";
     fs::write(dir.join("material-a.toml"), material)?;
@@ -154,10 +149,10 @@ fn repeated_scene_dependencies_preserve_aliases_and_ids() -> Result<(), Error> {
     let inline_mesh = "{ src = 'cube.glb', inherit-lods = false, lods = [], optimize = false }";
     let mut scene = String::from("[scene]\n");
     for index in 0..32 {
-        let material = if index == 1 {
-            "material-b.toml"
-        } else {
-            "material-a.toml"
+        let material = match index {
+            1 => "'material-b.toml'",
+            3 => "{ color = '#ffffff' }",
+            _ => "'material-a.toml'",
         };
         let mesh = if index == 2 {
             "'mesh.toml'"
@@ -165,35 +160,105 @@ fn repeated_scene_dependencies_preserve_aliases_and_ids() -> Result<(), Error> {
             inline_mesh
         };
         scene.push_str(&format!(
-            "\n[[scene.ref]]\nmaterials = ['{material}']\nmesh = {mesh}\n"
+            "\n[[scene.ref]]\nmaterials = [{material}]\nmesh = {mesh}\n"
         ));
     }
     fs::write(dir.join("scene.toml"), scene)?;
+    fs::copy(dir.join("scene.toml"), dir.join("alias.toml"))?;
+    fs::write(
+        dir.join("inline.toml"),
+        "[[scene.ref]]\nmesh = { src = '/cube.glb', offset = [5.0, 0.0, 0.0] }\n\
+         materials = [{ color = '#112233' }]\n",
+    )?;
     fs::write(
         dir.join("pak.toml"),
-        "[[content.group]]\nassets = ['scene.toml']\n",
+        "[[content.group]]\nname = 'shared'\nassets = ['scene.toml', 'alias.toml']\n\
+         [[content.group]]\nname = 'inline'\nassets = ['inline.toml']\n",
     )?;
 
     let destination = dir.join("scene.pak");
-    PakBuf::bake(dir.join("pak.toml"), &destination).unwrap();
-    let mut pak = PakBuf::open(destination)?;
-    let scene = pak.read_scene("scene")?;
-    let references = scene.refs().collect::<Vec<_>>();
-    assert_eq!(references.len(), 32);
-    for reference in &references {
-        assert_eq!(reference.materials(), references[0].materials());
-        assert_eq!(reference.mesh(), references[0].mesh());
-    }
-    assert_eq!(pak.material_id("material-a"), pak.material_id("material-b"));
-    assert_eq!(pak.mesh_id("mesh"), references[0].mesh());
-    assert_eq!(pak.material_count(), 1);
-    assert_eq!(pak.mesh_count(), 1);
+    PakBuf::bake_with_dir_without_cargo_watches(dir.join("pak.toml"), &destination, dir)?;
+    Ok(PakBuf::open(destination)?)
+}
 
-    drop(pak);
+#[test]
+fn parallel_scene_bakes_preserve_aliases_and_inline_keys_across_roots() -> anyhow::Result<()> {
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let (left, right) = rayon::join(
+        || bake_scene_dependencies(first.path()),
+        || bake_scene_dependencies(second.path()),
+    );
+    let mut pak = left?;
+    let mut other = right?;
+    assert!(pak.entries().eq(other.entries()));
+    assert!(pak.segment_file_names().eq(other.segment_file_names()));
+    for name in std::iter::once("scene.pak").chain(pak.segment_file_names()) {
+        assert_eq!(
+            fs::read(first.path().join(name))?,
+            fs::read(second.path().join(name))?
+        );
+    }
+
+    let scene = pak.scene("scene").unwrap();
+    let inline = pak.scene("inline").unwrap();
+    let material = pak.material("material-a").unwrap();
+    let mesh = pak.mesh("mesh").unwrap();
+    assert_eq!(
+        pak.entries().collect::<Vec<_>>(),
+        [
+            ("alias", AssetKey::Scene(scene)),
+            ("inline", AssetKey::Scene(inline)),
+            ("material-a", AssetKey::Material(material)),
+            ("material-b", AssetKey::Material(material)),
+            ("mesh", AssetKey::Mesh(mesh)),
+            ("scene", AssetKey::Scene(scene)),
+        ]
+    );
+    assert_eq!(
+        pak.scene_keys().collect::<BTreeSet<_>>(),
+        BTreeSet::from([scene, inline])
+    );
+    let shared = pak.read_scene(scene)?;
+    assert_eq!(shared.refs().len(), 32);
+    for reference in shared.refs() {
+        assert_eq!(reference.materials(), &[material]);
+        assert_eq!(reference.mesh(), Some(mesh));
+    }
+
+    let inline_scene = pak.read_scene(inline)?;
+    let reference = inline_scene.refs().next().unwrap();
+    let inline_mesh = reference.mesh().unwrap();
+    let inline_material = reference.materials()[0];
+    assert_ne!(mesh, inline_mesh);
+    assert_ne!(material, inline_material);
+    assert_eq!(pak.mesh_count(), 2);
+    assert_eq!(pak.material_count(), 2);
+    assert_eq!(
+        pak.mesh_keys().collect::<BTreeSet<_>>(),
+        BTreeSet::from([mesh, inline_mesh])
+    );
+    assert_eq!(
+        pak.material_keys().collect::<BTreeSet<_>>(),
+        BTreeSet::from([material, inline_material])
+    );
+
+    // Keys from the first archive must resolve even without aliases in the second.
+    assert!(!other.read_mesh(inline_mesh)?.primitives().is_empty());
+    let white = pak.read_material(material).unwrap().color;
+    let color = pak.read_material(inline_material).unwrap().color;
+    assert_eq!(other.read_material(inline_material).unwrap().color, color);
+    assert_eq!(
+        pak.bitmap_keys().collect::<BTreeSet<_>>(),
+        BTreeSet::from([white, color])
+    );
+    assert_eq!(
+        other.read_bitmap(color)?.pixels(),
+        &[0x11, 0x22, 0x33, 0xff]
+    );
     Ok(())
 }
 
-#[cfg(feature = "bake")]
 #[test]
 fn transitive_direct_aggregate_uses_its_own_policy_for_dependencies() -> Result<(), Error> {
     let generated_dir =
@@ -220,8 +285,13 @@ fn transitive_direct_aggregate_uses_its_own_policy_for_dependencies() -> Result<
     let destination = generated_dir.join("scene.pak");
 
     PakBuf::bake(&manifest, &destination).unwrap();
-    let pak = PakBuf::open(&destination)?;
-    let mut dependency = pak.stream_blob("payload.bin")?;
+    let mut pak = PakBuf::open(&destination)?;
+    let scene = pak.read_scene(pak.scene("a-scene").unwrap())?;
+    let mesh = scene.refs().next().unwrap().mesh().unwrap();
+    assert_eq!(pak.mesh("z-mesh"), Some(mesh));
+    let blob = pak.read_mesh(mesh)?.blob().unwrap();
+    assert_eq!(pak.blob("payload.bin"), Some(blob));
+    let mut dependency = pak.stream_blob(blob)?;
     let mut bytes = Vec::new();
     dependency.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"mesh dependency");
@@ -233,7 +303,7 @@ fn transitive_direct_aggregate_uses_its_own_policy_for_dependencies() -> Result<
     {
         fs::remove_file(generated_dir.join(mesh_sidecar))?;
     }
-    let mut dependency = pak.stream_blob("payload.bin")?;
+    let mut dependency = pak.stream_blob(blob)?;
     let mut bytes = Vec::new();
     dependency.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"mesh dependency");

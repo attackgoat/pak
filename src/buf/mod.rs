@@ -7,9 +7,11 @@ mod asset;
 mod bitmap;
 mod blob;
 mod content;
+mod identity;
 mod material;
 mod mesh;
 mod mesh_source;
+mod plan;
 mod scene;
 mod writer;
 
@@ -31,18 +33,17 @@ use {
         blob::BlobAsset,
         material::{ColorRef, EmissiveRef, MaterialAsset, NormalRef, ScalarRef},
         mesh::MeshAsset,
+        plan::{Imports, Plan},
         scene::AssetRef,
         writer::{StoragePolicy, Writer},
     },
     crate::{
-        MaterialId, MeshId, PakBuf,
+        MaterialKey, MeshKey, PakBuf,
         bitmap::CompressedBitmap,
         opacity_micromap::{OpacityMicromap, OpacityMicromapRecipe},
     },
     anyhow::Context,
-    log::info,
     ordered_float::OrderedFloat,
-    parking_lot::Mutex,
     serde::{
         Deserialize, Deserializer,
         de::{Error, SeqAccess, Visitor, value::SeqAccessDeserializer},
@@ -53,18 +54,16 @@ use {
         fmt::{Debug, Formatter},
         fs::{File, create_dir_all},
         num::FpCategory,
-        path::{Path, PathBuf},
-        sync::Arc,
+        path::{Component, Path, PathBuf},
     },
     tempfile::NamedTempFile,
-    tokio::runtime::Runtime,
 };
 
 pub struct DerivedAssetBakeCandidate<'a> {
     pub alpha_bitmap: &'a CompressedBitmap,
     pub indices: Box<[u32]>,
-    pub material: MaterialId,
-    pub mesh: MeshId,
+    pub material: MaterialKey,
+    pub mesh: MeshKey,
     pub primitive: u32,
     pub texture0: Box<[[f32; 2]]>,
 }
@@ -95,16 +94,16 @@ pub trait DerivedAssetBaker {
         1
     }
 
-    /// Augments a batch while preserving its mesh ID order. Independent bakers may override this.
+    /// Augments a batch in place. Each key identifies the mesh at the same position.
     fn bake_meshes(
         &mut self,
-        first_index: usize,
+        keys: &[MeshKey],
         meshes: &mut [crate::mesh::Mesh],
     ) -> anyhow::Result<()> {
-        for (offset, mesh) in meshes.iter_mut().enumerate() {
-            self.bake_mesh(mesh).with_context(|| {
-                format!("baking mesh metadata for mesh {}", first_index + offset)
-            })?;
+        anyhow::ensure!(keys.len() == meshes.len(), "mesh batch key count mismatch");
+        for (key, mesh) in keys.iter().zip(meshes) {
+            self.bake_mesh(mesh)
+                .with_context(|| format!("baking mesh metadata for mesh {key}"))?;
         }
         Ok(())
     }
@@ -125,28 +124,25 @@ pub struct MeshLodImport<'a> {
 /// Additional neutral layouts requested before import.
 pub type MeshLodRequests = fn(MeshLodImport<'_>) -> anyhow::Result<Box<[LodRequest]>>;
 
-/// Given some parent directory and a filename, returns just the portion after the directory.
+/// Aliases use project-relative paths, including dependencies in sibling directories.
 fn file_key(dir: impl AsRef<Path>, path: impl AsRef<Path>) -> String {
-    let res_dir = dir.as_ref();
-    let path = path.as_ref();
-
-    let mut key = vec![];
-    for part in path.ancestors() {
-        if part == res_dir {
-            break;
-        }
-
-        if !key.is_empty() {
-            key.push("/".to_string());
-        }
-
-        if let Some(file_name) = part.file_name() {
-            key.push(file_name.to_string_lossy().to_string());
-        }
+    let mut base = dir.as_ref().components().peekable();
+    let mut source = path.as_ref().components().peekable();
+    while base.peek().is_some() && base.peek() == source.peek() {
+        base.next();
+        source.next();
     }
-
-    let key = key.into_iter().rev().collect::<String>();
-    key.strip_suffix(".toml").unwrap_or(&key).to_owned()
+    let mut key = "../".repeat(base.count());
+    for part in source {
+        if !key.is_empty() && !key.ends_with('/') {
+            key.push('/');
+        }
+        key.push_str(&part.as_os_str().to_string_lossy());
+    }
+    if let Some(stem) = key.strip_suffix(".toml") {
+        key.truncate(stem.len());
+    }
+    key
 }
 
 fn is_cargo_build() -> bool {
@@ -178,18 +174,18 @@ fn parent(path: impl AsRef<Path>) -> PathBuf {
 
 fn project_path(dir: impl AsRef<Path>, path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
-    if !path.is_absolute() {
+    if !path.has_root() {
         return dir.as_ref().join(path);
     }
 
-    path.components()
-        .fold(dir.as_ref().to_path_buf(), |res, component| {
-            if let std::path::Component::Normal(part) = component {
-                res.join(part)
-            } else {
-                res
-            }
-        })
+    // The leading slash denotes the project root. Let the filesystem resolve `..`
+    // after symlinks, just as it does for a relative reference.
+    let mut res = dir.as_ref().to_path_buf();
+    res.extend(
+        path.components()
+            .filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir)),
+    );
+    res
 }
 
 fn parse_hex_color(val: &str) -> Option<[u8; 4]> {
@@ -295,40 +291,10 @@ trait Canonicalize {
         src_dir: impl AsRef<Path>,
         src: impl AsRef<Path>,
     ) -> PathBuf {
-        // info!(
-        //     "Getting path for {} in {} (res_dir={}, absolute={})",
-        //     src.as_ref().display(),
-        //     src_dir.as_ref().display(),
-        //     project_dir.as_ref().display(),
-        //     src.as_ref().is_absolute()
-        // );
-
-        // Absolute paths are 'project aka resource directory' absolute, not *your host file system*
-        // absolute!
-        let res = if src.as_ref().is_absolute() {
-            // TODO: This could be way simpler!
-
-            // Build an array of path items (file and directories) until the root
-            let mut temp = Some(src.as_ref());
-            let mut parts = vec![];
-            while let Some(path) = temp {
-                if let Some(part) = path.file_name() {
-                    parts.push(part);
-                    temp = path.parent();
-                } else {
-                    break;
-                }
-            }
-
-            // Paste the incoming path (minus root) onto the res_dir parameter
-            let mut temp = project_dir.as_ref().to_path_buf();
-            for part in parts.iter().rev() {
-                temp = temp.join(part);
-            }
-
-            temp
+        let res = if src.as_ref().has_root() {
+            project_path(project_dir, src)
         } else {
-            src_dir.as_ref().join(&src)
+            src_dir.as_ref().join(src)
         };
 
         dunce::canonicalize(&res).unwrap_or(res)
@@ -659,39 +625,41 @@ impl PakBuf {
     ) -> anyhow::Result<()> {
         cargo_watches.re_run_if_changed(&src);
 
-        let rt = Arc::new(Runtime::new()?);
-        let mut tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>> = vec![];
-        let writer: Arc<Mutex<Writer>> = Arc::new(Mutex::new(Default::default()));
-
-        // Load the source file into an Asset::Content instance
-        let src_dir = dir.as_ref().to_path_buf();
+        let mut writer = Writer::default();
+        let dir = dir.as_ref();
+        let src_dir = dunce::canonicalize(if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        })
+        .with_context(|| format!("resolving pak asset root {}", dir.display()))?;
         let content = Asset::read(&src)?
             .into_content()
             .context("Unable to read asset file")?;
 
-        {
-            let mut writer = writer.lock();
-            writer.cargo_watches = cargo_watches;
-            let mut layouts = BTreeSet::new();
-            for request in content.default_lod_requests() {
-                anyhow::ensure!(
-                    layouts.insert(request.layout),
-                    "duplicate default lod vertex layout request"
-                );
-            }
-            writer.default_lods = content.default_lod_requests().into();
-            writer.default_source_lods = content.default_source_lods();
-            writer.mesh_lod_requests = baker.as_ref().and_then(|baker| baker.mesh_lod_requests());
-            content.lod.resolve(&LodSettings::default())?;
-            writer.lod = content.lod.clone();
-            writer.with_compression_is(content.compression()?);
+        let mut layouts = BTreeSet::new();
+        for request in content.default_lod_requests() {
+            anyhow::ensure!(
+                layouts.insert(request.layout),
+                "duplicate default lod vertex layout request"
+            );
         }
+        content.lod.resolve(&LodSettings::default())?;
+        let imports = Imports {
+            cargo_watches,
+            default_lods: content.default_lod_requests().into(),
+            default_source_lods: content.default_source_lods(),
+            mesh_lod_requests: baker.as_ref().and_then(|baker| baker.mesh_lod_requests()),
+            lod: content.lod.clone(),
+            ..Default::default()
+        };
+        writer.with_compression_is(content.compression()?);
         let debug_bake = is_debug_bake(var("PROFILE").ok().as_deref());
         if debug_bake {
-            writer.lock().set_segments(content.debug_segment_names())?;
+            writer.set_segments(content.debug_segment_names())?;
         }
 
-        let mut planned = Vec::new();
+        let mut plan = Plan::new(&src_dir);
         for selected in content.selected_assets(&src_dir)? {
             let asset_path = &selected.path;
             let asset_parent = parent(asset_path);
@@ -699,14 +667,20 @@ impl PakBuf {
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(str::to_ascii_lowercase);
+            // Match the source normalization used by inline recipes. Keep the selected
+            // path for the alias, which may be a symlink to the same source.
+            let source = || {
+                dunce::canonicalize(asset_path)
+                    .with_context(|| format!("resolving source {}", asset_path.display()))
+            };
             let mut asset = match extension.as_deref() {
-                Some("glb" | "gltf") => Asset::Mesh(MeshAsset::new(asset_path)),
+                Some("glb" | "gltf") => Asset::Mesh(MeshAsset::new(source()?)),
                 Some(
                     "jpg" | "jpeg" | "png" | "bmp" | "tga" | "dds" | "webp" | "gif" | "ico"
                     | "tiff",
-                ) => Asset::Bitmap(BitmapAsset::new(asset_path)),
+                ) => Asset::Bitmap(BitmapAsset::new(source()?)),
                 Some("toml") => Asset::read(asset_path)?,
-                _ => Asset::Blob(BlobAsset::new(asset_path)),
+                _ => Asset::Blob(BlobAsset::new(source()?)),
             };
             if extension.as_deref() == Some("toml") {
                 match &mut asset {
@@ -721,12 +695,6 @@ impl PakBuf {
                     _ => anyhow::bail!("content groups may only select bakeable assets"),
                 }
             }
-            asset = match asset {
-                Asset::Bitmap(bitmap) => Asset::Bitmap(
-                    bitmap.with_default_color_compression_if(selected.texture_compression),
-                ),
-                asset => asset,
-            };
             let policy = StoragePolicy {
                 animation: if matches!(asset, Asset::Animation(_)) {
                     anyhow::ensure!(
@@ -748,181 +716,71 @@ impl PakBuf {
                 compression: selected.compression,
                 texture_compression: selected.texture_compression,
             };
-            planned.push((selected.path, policy, asset));
+            cargo_watches.re_run_if_changed(asset_path);
+            plan.declare(asset, asset_path, policy)?;
         }
 
-        // Register every direct declaration before baking so direct policy always wins over an
-        // inherited dependency policy, regardless of which top-level asset references it first.
+        plan.bake(&imports, &mut writer)?;
+        let dst = dst.as_ref();
+        if let Some(parent) = dst.parent() {
+            create_dir_all(parent).context("Unable to create directory")?;
+        }
+
+        if let Some(baker) = baker.as_deref_mut() {
+            writer.bake_derived_assets(baker)?;
+        }
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        // Writer replaces its destination, so retain only the temporary path here.
+        // Keep it beside the final archive so generation sidecars resolve identically.
+        let staged_pak = NamedTempFile::new_in(parent)
+            .context("creating staged pak file")?
+            .into_temp_path();
+        writer
+            .write(&staged_pak)
+            .context("Unable to write pak file")?;
+
+        let mut reports = Vec::with_capacity(2);
         {
-            let mut writer = writer.lock();
-            for (_, policy, asset) in &planned {
-                writer.register_direct_policy(asset.clone(), *policy)?;
-            }
-        }
-
-        // Process each file we find as a separate runtime task.
-        for (asset_path, policy, asset) in planned {
-            info!("processing {}", asset_path.display());
-
-            cargo_watches.re_run_if_changed(&asset_path);
-            writer.lock().set_active_policy(policy);
-
-            match asset {
-                Asset::Animation(anim) => {
-                    let writer = Arc::clone(&writer);
-                    let src_dir = src_dir.clone();
-                    let asset_path = asset_path.clone();
-                    tasks.push(rt.spawn_blocking(move || {
-                        anim.bake(&writer, src_dir, &asset_path)
-                            .context(asset_path.as_os_str().to_string_lossy().into_owned())?;
-                        Ok(())
-                    }));
-                }
-                Asset::Bitmap(mut bitmap) => {
-                    let writer = Arc::clone(&writer);
-                    let src_dir = src_dir.clone();
-                    let asset_path = asset_path.clone();
-                    tasks.push(rt.spawn_blocking(move || {
-                        bitmap
-                            .bake_from_path(&writer, src_dir, Some(&asset_path))
-                            .context(asset_path.as_os_str().to_string_lossy().into_owned())?;
-                        Ok(())
-                    }));
-                }
-                Asset::BitmapFont(blob) => {
-                    let writer = Arc::clone(&writer);
-                    let src_dir = src_dir.clone();
-                    let asset_path = asset_path.clone();
-                    tasks.push(rt.spawn_blocking(move || {
-                        blob.bake_bitmap_font(&writer, src_dir, &asset_path)
-                            .context(asset_path.as_os_str().to_string_lossy().into_owned())?;
-                        Ok(())
-                    }));
-                }
-                Asset::Blob(blob) => {
-                    let writer = Arc::clone(&writer);
-                    let src_dir = src_dir.clone();
-                    let asset_path = asset_path.clone();
-                    tasks.push(rt.spawn_blocking(move || {
-                        blob.bake_from_path(&writer, &src_dir, &asset_path)
-                            .context(asset_path.as_os_str().to_string_lossy().into_owned())?;
-                        Ok(())
-                    }));
-                }
-                Asset::Material(mut material) => {
-                    let writer = Arc::clone(&writer);
-                    let src_dir = src_dir.clone();
-                    let asset_path = asset_path.clone();
-                    let rt2 = rt.clone();
-                    tasks.push(rt.spawn_blocking(move || {
-                        material
-                            .bake(&rt2, &writer, src_dir, Some(&asset_path))
-                            .context(asset_path.as_os_str().to_string_lossy().into_owned())?;
-                        Ok(())
-                    }));
-                }
-                Asset::Mesh(mesh) => {
-                    let writer = Arc::clone(&writer);
-                    let src_dir = src_dir.clone();
-                    let asset_path = asset_path.clone();
-                    tasks.push(rt.spawn_blocking(move || {
-                        mesh.bake(&writer, &src_dir, Some(&asset_path))
-                            .context(asset_path.as_os_str().to_string_lossy().into_owned())?;
-                        Ok(())
-                    }));
-                }
-                Asset::Scene(scene) => {
-                    let writer = Arc::clone(&writer);
-                    let src_dir = src_dir.clone();
-                    let asset_path = asset_path.clone();
-                    let rt2 = rt.clone();
-                    tasks.push(rt.spawn_blocking(move || {
-                        scene
-                            .bake(&rt2, &writer, &src_dir, &asset_path)
-                            .context(asset_path.as_os_str().to_string_lossy().into_owned())?;
-                        Ok(())
-                    }));
-                }
-                _ => unreachable!("planning rejects non-bakeable assets"),
-            }
-
-            // IDs are assigned when an asset commits to Writer. Await each top-level asset before
-            // spawning the next one so task completion timing cannot change the generated IDs.
-            let task = tasks.pop().expect("asset branch must create one bake task");
-            rt.block_on(task).context("spawned task failed")??;
-        }
-
-        let result: anyhow::Result<()> = rt.block_on(async {
-            for task in tasks.into_iter() {
-                task.await.context("spawned task failed")??;
-            }
-
-            let dst = dst.as_ref().to_path_buf();
-            if let Some(parent) = dst.parent() {
-                create_dir_all(parent).context("Unable to create directory")?;
-            }
-
-            let mut writer = Arc::try_unwrap(writer)
-                .map_err(|_| anyhow::anyhow!("pak writer still has active users"))?
-                .into_inner();
-            if let Some(baker) = baker.as_deref_mut() {
-                writer.bake_derived_assets(baker)?;
-            }
-            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-            // Writer replaces its destination, so retain only the temporary path here.
-            // Keep it beside the final archive so generation sidecars resolve identically.
-            let staged_pak = NamedTempFile::new_in(parent)
-                .context("creating staged pak file")?
-                .into_temp_path();
-            writer
-                .write(&staged_pak)
-                .context("Unable to write pak file")?;
-
-            let mut reports = Vec::with_capacity(2);
+            let mut pak =
+                Self::open(&staged_pak).context("opening staged pak for lod reporting")?;
+            for (extension, diagnostics) in
+                [("mesh-lods.csv", false), ("mesh-lod-diagnostics.csv", true)]
             {
-                let mut pak =
-                    Self::open(&staged_pak).context("opening staged pak for lod reporting")?;
-                for (extension, diagnostics) in
-                    [("mesh-lods.csv", false), ("mesh-lod-diagnostics.csv", true)]
-                {
-                    let path = dst.with_extension(extension);
-                    anyhow::ensure!(
-                        !path.is_dir(),
-                        "mesh lod report destination is a directory: {}",
-                        path.display()
-                    );
-                    let report =
-                        NamedTempFile::new_in(parent).context("creating staged mesh lod report")?;
-                    if diagnostics {
-                        pak.write_mesh_lod_diagnostics(report.path())
-                    } else {
-                        pak.write_mesh_lod_report(report.path())
-                    }
-                    .with_context(|| format!("writing mesh lod report {}", path.display()))?;
-                    reports.push((report, path));
+                let path = dst.with_extension(extension);
+                anyhow::ensure!(
+                    !path.is_dir(),
+                    "mesh lod report destination is a directory: {}",
+                    path.display()
+                );
+                let report =
+                    NamedTempFile::new_in(parent).context("creating staged mesh lod report")?;
+                if diagnostics {
+                    pak.write_mesh_lod_diagnostics(report.path())
+                } else {
+                    pak.write_mesh_lod_report(report.path())
                 }
+                .with_context(|| format!("writing mesh lod report {}", path.display()))?;
+                reports.push((report, path));
             }
+        }
 
-            // Publish complete reports first; any report failure must leave the archive intact.
-            for (report, path) in reports {
-                report
-                    .persist(&path)
-                    .map_err(|error| error.error)
-                    .with_context(|| format!("publishing mesh lod report {}", path.display()))?;
-            }
-            staged_pak
-                .persist(&dst)
+        // Publish complete reports first; any report failure must leave the archive intact.
+        for (report, path) in reports {
+            report
+                .persist(&path)
                 .map_err(|error| error.error)
-                .context("publishing pak file")?;
+                .with_context(|| format!("publishing mesh lod report {}", path.display()))?;
+        }
+        staged_pak
+            .persist(dst)
+            .map_err(|error| error.error)
+            .context("publishing pak file")?;
 
-            if let Ok(directory) = File::open(parent) {
-                let _ = directory.sync_all();
-            }
+        if let Ok(directory) = File::open(parent) {
+            let _ = directory.sync_all();
+        }
 
-            Ok(())
-        });
-
-        result
+        Ok(())
     }
 }
 
@@ -1026,6 +884,37 @@ mod tests {
             .join("adventurer")
             .join("barbarian.toml");
 
-        assert_eq!(file_key(root, asset), "kaykit/adventurer/barbarian");
+        assert_eq!(file_key(&root, asset), "kaykit/adventurer/barbarian");
+        assert_eq!(
+            file_key(root, "project/shared/source.bin"),
+            "../shared/source.bin"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_symlinks_and_references_share_a_recipe() -> anyhow::Result<()> {
+        use {
+            crate::{Pak as _, PakBuf},
+            std::{fs, os::unix::fs::symlink},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("source.bin"), [1, 2])?;
+        symlink("source.bin", root.join("link.bin"))?;
+        fs::write(root.join("named.toml"), "[blob]\nsrc = 'link.bin'\n")?;
+        fs::write(
+            root.join("pak.toml"),
+            "[[content.group]]\nassets = ['*.bin', 'named.toml']\n",
+        )?;
+        let dst = root.join("test.pak");
+        PakBuf::bake(root.join("pak.toml"), &dst)?;
+        let pak = PakBuf::open(dst)?;
+        assert_eq!(pak.blob_count(), 1);
+        let key = pak.blob("source.bin").unwrap();
+        assert_eq!(pak.blob("link.bin"), Some(key));
+        assert_eq!(pak.blob("named"), Some(key));
+        Ok(())
     }
 }

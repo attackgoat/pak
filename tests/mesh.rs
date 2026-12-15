@@ -2,12 +2,17 @@
 
 use {
     pak::{
-        Pak as _, PakBuf,
+        MeshKey, OpacityMicromapPayloadKey, Pak as _, PakBuf,
         buf::{DerivedAssetBakeCandidate, DerivedAssetBakeOutput, DerivedAssetBaker},
         mesh::{Mesh, VertexType},
+        opacity_micromap::{OpacityMicromap, OpacityMicromapKey, OpacityMicromapRecipe},
         scene::DataData,
     },
-    std::{fs, io::ErrorKind, path::Path},
+    std::{
+        fs,
+        io::{ErrorKind, Read as _},
+        path::Path,
+    },
 };
 
 struct MetadataBaker {
@@ -89,9 +94,12 @@ fn mesh_metadata_and_blob_round_trip_with_final_hook_and_identity() {
     .unwrap();
     assert_eq!(baker.calls, 2, "key ordering must not change mesh identity");
     let mut pak = PakBuf::open(&output).unwrap();
-    let a = pak.read_mesh("a").unwrap();
-    let b = pak.read_mesh("b").unwrap();
-    let c = pak.read_mesh("c").unwrap();
+    let key = pak.mesh("a").unwrap();
+    assert_eq!(pak.mesh("b"), Some(key));
+    assert_ne!(pak.mesh("c").unwrap(), key);
+    let a = pak.read_mesh(key).unwrap();
+    let b = pak.read_mesh(pak.mesh("b").unwrap()).unwrap();
+    let c = pak.read_mesh(pak.mesh("c").unwrap()).unwrap();
     assert_eq!(a.data, b.data);
     assert_ne!(a.data, c.data);
     let authored = a
@@ -114,10 +122,7 @@ fn mesh_metadata_and_blob_round_trip_with_final_hook_and_identity() {
         1.25
     );
     assert!(a.data("missing").is_none());
-    assert_eq!(
-        pak.read_blob_id(a.blob().unwrap()).unwrap(),
-        b"mesh payload"
-    );
+    assert_eq!(pak.read_blob(a.blob().unwrap()).unwrap(), b"mesh payload");
     assert!(pak.opacity_micromap_infos().is_empty());
 }
 
@@ -129,12 +134,65 @@ fn mesh_metadata_without_hook_preserves_authored_values() {
     let output = root.join("meshes.pak");
     PakBuf::bake_with_dir_without_cargo_watches(root.join("pak.toml"), &output, root).unwrap();
     let mut pak = PakBuf::open(&output).unwrap();
-    let mesh = pak.read_mesh("a").unwrap();
+    let mesh = pak.read_mesh(pak.mesh("a").unwrap()).unwrap();
     assert_eq!(mesh.data("generated").unwrap().expect_str(), "replace me");
     assert_eq!(
-        pak.read_blob_id(mesh.blob().unwrap()).unwrap(),
+        pak.read_blob(mesh.blob().unwrap()).unwrap(),
         b"mesh payload"
     );
+}
+
+#[test]
+fn shared_mesh_blob_uses_the_direct_alias_policy_or_rejects_conflicts() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fixture(root);
+    fs::write(root.join("z-alias.toml"), "[blob]\nsrc = 'payload.bin'\n")?;
+    let manifest = root.join("pak.toml");
+    let output = root.join("shared.pak");
+    let meshes = "[[content.group]]\ncompression = 'snap'\nassets = ['a.toml']\n\
+                  [[content.group]]\ncompression = 'brotli'\nassets = ['c.toml']\n";
+    let direct =
+        "[[content.group]]\nname = 'raw'\ncompression = 'none'\nassets = ['z-alias.toml']\n";
+    let conflicting = "[[content.group]]\ncompression = 'snap'\nassets = ['payload.bin']\n";
+
+    for (groups, message) in [
+        (meshes.to_owned(), "conflicting inherited storage policies"),
+        (
+            format!("{direct}{conflicting}"),
+            "conflicting storage policies",
+        ),
+    ] {
+        fs::write(&manifest, groups)?;
+        let error = PakBuf::bake(&manifest, &output).unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+        assert!(!output.exists());
+    }
+
+    // Both meshes sort before the uncompressed declaration, which names the same recipe.
+    fs::write(&manifest, format!("{meshes}{direct}"))?;
+    PakBuf::bake(&manifest, &output)?;
+    let mut pak = PakBuf::open(output)?;
+    let key = pak.blob("z-alias").unwrap();
+    assert_eq!(pak.blob("payload.bin"), Some(key));
+    assert!(pak.blob_keys().eq([key]));
+    for name in ["a", "c"] {
+        assert_eq!(pak.read_mesh(pak.mesh(name).unwrap())?.blob(), Some(key));
+    }
+    let mut bytes = Vec::new();
+    pak.stream_blob(key)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"mesh payload");
+    for name in pak.segment_file_names() {
+        let segment = fs::read(root.join(name))?;
+        assert_eq!(
+            segment
+                .windows(bytes.len())
+                .any(|window| window == bytes.as_slice()),
+            name.contains("-raw."),
+            "{name}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -157,6 +215,100 @@ fn mesh_hook_failure_does_not_publish_archive() {
     assert!(format!("{error:#}").contains("mesh hook failed"));
     assert!(error.to_string().contains("baking mesh metadata for mesh"));
     assert!(!output.exists());
+}
+
+struct KeyBaker;
+
+impl DerivedAssetBaker for KeyBaker {
+    fn mesh_batch_size(&self) -> usize {
+        2
+    }
+
+    fn bake_meshes(&mut self, keys: &[MeshKey], meshes: &mut [Mesh]) -> anyhow::Result<()> {
+        assert_eq!(keys.len(), meshes.len());
+        for (key, mesh) in keys.iter().zip(meshes) {
+            mesh.data
+                .insert("baked-key", DataData::String(key.to_string()));
+        }
+        Ok(())
+    }
+
+    fn bake(
+        &mut self,
+        candidate: &DerivedAssetBakeCandidate<'_>,
+    ) -> anyhow::Result<Box<[DerivedAssetBakeOutput]>> {
+        let triangles = candidate.indices.len() / 3;
+        let payload =
+            OpacityMicromap::new([], [], [], vec![-1; triangles], [], triangles as u32, 0).unwrap();
+        Ok(Box::new([DerivedAssetBakeOutput {
+            payload,
+            recipe: OpacityMicromapRecipe([7; 32]),
+            source_mip: 0,
+        }]))
+    }
+}
+
+#[test]
+fn mesh_batch_keys_and_micromap_payloads_match_the_published_recipes() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fixture(root);
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 0]))
+        .save(root.join("mask.png"))?;
+    fs::write(
+        root.join("cutout.toml"),
+        "[material]\nalpha-test = true\ncolor = { src = 'mask.png', compression = 'bc3' }\n",
+    )?;
+    fs::write(
+        root.join("scene.toml"),
+        "[[scene.ref]]\nmesh = 'a.toml'\nmaterials = ['cutout.toml']\n\
+         [[scene.ref]]\nmesh = 'b.toml'\nmaterials = ['cutout.toml']\n",
+    )?;
+    fs::write(
+        root.join("pak.toml"),
+        "[[content.group]]\nassets = ['scene.toml', 'c.toml']\n",
+    )?;
+    let output = root.join("derived.pak");
+    PakBuf::bake_with_dir_and_derived_assets_without_cargo_watches(
+        root.join("pak.toml"),
+        &output,
+        root,
+        &mut KeyBaker,
+    )?;
+
+    let mut pak = PakBuf::open(output)?;
+    let keys = pak.mesh_keys().collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2);
+    for key in keys {
+        let mesh = pak.read_mesh(key)?;
+        assert_eq!(
+            mesh.data("baked-key").unwrap().expect_str(),
+            key.to_string()
+        );
+    }
+
+    let composite = OpacityMicromapKey {
+        mesh: pak.mesh("a").unwrap(),
+        material: pak.material("cutout").unwrap(),
+        primitive: 0,
+        recipe: OpacityMicromapRecipe([7; 32]),
+        source_mip: 0,
+    };
+    assert_eq!(pak.mesh("b"), Some(composite.mesh));
+    let payload: OpacityMicromapPayloadKey = pak.opacity_micromap(composite).unwrap();
+    assert!(pak.opacity_micromap_keys().eq([payload]));
+    assert_eq!(pak.opacity_micromap_infos().len(), 1);
+    assert_eq!(pak.opacity_micromap_infos()[0].payload, payload);
+    let micromap = pak.read_opacity_micromap(payload)?;
+    assert_eq!(micromap.indices(), &[-1; 12]);
+    assert_eq!(
+        pak.opacity_micromap(OpacityMicromapKey {
+            recipe: OpacityMicromapRecipe([8; 32]),
+            ..composite
+        }),
+        None
+    );
+    Ok(())
 }
 
 #[test]
@@ -211,7 +363,7 @@ fn authored_tangents_without_uv0_bake_and_round_trip() {
         let output = root.join("tangents.pak");
         PakBuf::bake_with_dir_without_cargo_watches(root.join("pak.toml"), &output, root).unwrap();
         let mut pak = PakBuf::open(output).unwrap();
-        let mesh = pak.read_mesh("mesh").unwrap();
+        let mesh = pak.read_mesh(pak.mesh("mesh").unwrap()).unwrap();
         let primitive = &mesh.primitives()[0];
         let base = primitive.base();
         assert_eq!(base.vertex_type(), VertexType::NORMAL | VertexType::TANGENT);
@@ -228,18 +380,20 @@ fn authored_tangents_without_uv0_bake_and_round_trip() {
 }
 
 #[test]
-fn previous_mesh_format_is_rejected_before_header_decode() {
+fn previous_archive_formats_are_rejected_before_header_decode() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("old.pak");
     for header in [
         b"ATTACKGOAT-PAK-V1.0 ",
         b"ATTACKGOAT-PAK-V1.9 ",
         b"ATTACKGOAT-PAK-V1.10",
+        b"ATTACKGOAT-PAK-V1.11",
+        b"ATTACKGOAT-PAK-V1.12",
     ] {
         fs::write(&output, header).unwrap();
         let error = PakBuf::open(&output).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
-        assert!(error.to_string().contains("V1.11"));
+        assert!(error.to_string().contains("V1.13"));
         assert!(error.to_string().contains("rebake"));
     }
 }
@@ -309,7 +463,7 @@ fn pack_lod_defaults_cover_direct_keyed_and_inline_imports_with_explicit_overrid
     "#,
     )
     .unwrap();
-    let mut previous_ids = None;
+    let mut previous_keys = None;
     for defaults in [
         Some((true, true)),
         None,
@@ -353,8 +507,8 @@ fn pack_lod_defaults_cover_direct_keyed_and_inline_imports_with_explicit_overrid
                 assert_eq!(primitive.lod_set(VertexType::POSITION).is_some(), position);
             }
         };
-        let mut ids = Vec::new();
-        for (key, normal, position) in [
+        let mut keys = Vec::new();
+        for (name, normal, position) in [
             ("cube.glb", normal, position),
             ("z-inherit", normal, position),
             ("z-empty", normal, position),
@@ -365,33 +519,34 @@ fn pack_lod_defaults_cover_direct_keyed_and_inline_imports_with_explicit_overrid
             ("z-normal-only", true, false),
             ("dependency", normal, position),
         ] {
-            ids.push(pak.mesh_id(key).unwrap());
+            let key = pak.mesh(name).unwrap();
+            keys.push(key);
             assert_lods(pak.read_mesh(key).unwrap(), normal, position);
         }
-        assert_eq!(pak.mesh_id("cube.glb"), pak.mesh_id("z-inherit"));
-        assert_ne!(pak.mesh_id("z-inherit"), pak.mesh_id("z-on"));
-        assert_ne!(pak.mesh_id("z-inherit"), pak.mesh_id("z-off"));
-        let overridden = pak.read_mesh("z-override").unwrap();
+        assert_eq!(pak.mesh("cube.glb"), pak.mesh("z-inherit"));
+        assert_ne!(pak.mesh("z-inherit"), pak.mesh("z-on"));
+        assert_ne!(pak.mesh("z-inherit"), pak.mesh("z-off"));
+        let overridden = pak.read_mesh(pak.mesh("z-override").unwrap()).unwrap();
         for primitive in overridden.primitives() {
             let set = primitive.lod_set(VertexType::POSITION).unwrap();
             assert_eq!(set.metric(), pak::mesh::LodMetric::SourceOnly);
             assert_eq!(set.levels().len(), 1);
         }
-        let on = pak.read_mesh("z-on").unwrap();
+        let on = pak.read_mesh(pak.mesh("z-on").unwrap()).unwrap();
         let settings: toml::Table =
             toml::from_str(on.data("pak.mesh-lod.settings").unwrap().expect_str()).unwrap();
         assert_eq!(settings["min-triangles"].as_integer(), Some(7));
         assert_eq!(settings["group-size"].as_integer(), Some(2));
-        let direct = pak.read_mesh("cube.glb").unwrap();
+        let direct = pak.read_mesh(pak.mesh("cube.glb").unwrap()).unwrap();
         let settings: toml::Table =
             toml::from_str(direct.data("pak.mesh-lod.settings").unwrap().expect_str()).unwrap();
         assert_eq!(settings["min-triangles"].as_integer(), Some(23));
         assert_eq!(settings["group-size"].as_integer(), Some(8));
-        let scene = pak.read_scene("a-scene").unwrap();
+        let scene = pak.read_scene(pak.scene("a-scene").unwrap()).unwrap();
         for reference in scene.refs() {
-            let id = reference.mesh().unwrap();
+            let key = reference.mesh().unwrap();
             if reference.id() == Some("inline") {
-                let mesh = pak.read_mesh_id(id).unwrap();
+                let mesh = pak.read_mesh(key).unwrap();
                 let settings: toml::Table =
                     toml::from_str(mesh.data("pak.mesh-lod.settings").unwrap().expect_str())
                         .unwrap();
@@ -404,9 +559,10 @@ fn pack_lod_defaults_cover_direct_keyed_and_inline_imports_with_explicit_overrid
                 "inline-override" => (normal, true),
                 _ => (normal, position),
             };
-            assert_lods(pak.read_mesh_id(id).unwrap(), expected.0, expected.1);
+            assert_lods(pak.read_mesh(key).unwrap(), expected.0, expected.1);
             if reference.id() == Some("inline-override") {
-                let mesh = pak.read_mesh_id(id).unwrap();
+                assert_eq!(pak.mesh("z-override"), Some(key));
+                let mesh = pak.read_mesh(key).unwrap();
                 for primitive in mesh.primitives() {
                     assert_eq!(
                         primitive.lod_set(VertexType::POSITION).unwrap().metric(),
@@ -414,14 +570,14 @@ fn pack_lod_defaults_cover_direct_keyed_and_inline_imports_with_explicit_overrid
                     );
                 }
             }
-            ids.push(id);
+            keys.push(key);
         }
-        if let Some(previous_ids) = previous_ids {
+        if let Some(previous_keys) = previous_keys {
             assert_eq!(
-                ids, previous_ids,
+                keys, previous_keys,
                 "pack defaults must not change raw mesh identities"
             );
         }
-        previous_ids = Some(ids);
+        previous_keys = Some(keys);
     }
 }
